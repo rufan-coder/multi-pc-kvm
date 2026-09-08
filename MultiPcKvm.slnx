@@ -1,0 +1,6 @@
+<Solution>
+  <Project Path="MultiPcKvm.App/MultiPcKvm.App.csproj" />
+  <Project Path="MultiPcKvm.Common/MultiPcKvm.Common.csproj" />
+  <Project Path="MultiPcKvm.Network/MultiPcKvm.Network.csproj" />
+  <Project Path="MultiPcKvm.Windows/MultiPcKvm.Windows.csproj" />
+</Solution>
