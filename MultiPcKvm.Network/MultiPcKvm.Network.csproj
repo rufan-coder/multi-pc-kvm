@@ -10,4 +10,8 @@
     <ProjectReference Include="..\MultiPcKvm.Common\MultiPcKvm.Common.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Folder Include="Configuration\" />
+  </ItemGroup>
+
 </Project>
