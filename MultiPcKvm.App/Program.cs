@@ -1,20 +1,39 @@
-﻿using MultiPcKvm.Common;
+using MultiPcKvm.Common;
+using MultiPcKvm.Windows;
 
-// 1) 보낼 메시지를 하나 만든다 (마우스가 100, 200 으로 움직였다고 가정)
-InputMessage 원본 = new InputMessage
+// ─────────────────────────────────────────────────────────────
+//  확인용: 마우스가 저절로 사각형을 그리며 움직이면 성공
+// ─────────────────────────────────────────────────────────────
+
+WindowsInputSender sender = new WindowsInputSender();
+
+Console.WriteLine("3초 뒤에 마우스가 저절로 움직입니다.");
+Console.WriteLine("마우스에서 손 떼고 화면을 보세요.");
+Thread.Sleep(3000);
+
+// 화면의 네 지점을 순서대로 찍으며 사각형을 그린다.
+// (좌표는 화면 왼쪽 위가 0,0 기준)
+Move(200, 200);   // 왼쪽 위
+Move(900, 200);   // 오른쪽 위
+Move(900, 700);   // 오른쪽 아래
+Move(200, 700);   // 왼쪽 아래
+Move(200, 200);   // 다시 시작점으로
+
+Console.WriteLine("\n끝. 아무 키나 누르세요.");
+Console.ReadKey();
+
+
+// 마우스를 한 지점으로 옮기고 잠깐 쉰다.
+// (안 쉬면 너무 빨라서 움직이는 게 안 보인다)
+void Move(int x, int y)
 {
-    Type = MessageType.MouseMove,
-    Value1 = 100,
-    Value2 = 200
-};
+    sender.Apply(new InputMessage
+    {
+        Type = MessageType.MouseMove,
+        Value1 = x,
+        Value2 = y
+    });
 
-// 2) 바이트로 바꾼다 — 실제로는 이 상태로 네트워크를 타고 간다
-byte[] 바이트 = 원본.ToBytes();
-
-// 3) 받은 쪽이 하는 일: 바이트를 다시 메시지로 되돌린다
-InputMessage 복원 = InputMessage.FromBytes(바이트);
-
-// 4) 보낸 것과 받은 것이 같은지 눈으로 확인
-Console.WriteLine($"보낸 것 : {원본.Type}, {원본.Value1}, {원본.Value2}");
-Console.WriteLine($"바이트   : {바이트.Length}개");
-Console.WriteLine($"받은 것 : {복원.Type}, {복원.Value1}, {복원.Value2}");
+    Console.WriteLine($"  → ({x}, {y}) 로 이동");
+    Thread.Sleep(600);
+}
