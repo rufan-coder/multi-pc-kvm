@@ -1,4 +1,7 @@
 <Solution>
+  <Folder Name="/솔루션 항목/">
+    <File Path="README.md" />
+  </Folder>
   <Project Path="MultiPcKvm.App/MultiPcKvm.App.csproj" />
   <Project Path="MultiPcKvm.Common/MultiPcKvm.Common.csproj" />
   <Project Path="MultiPcKvm.Network/MultiPcKvm.Network.csproj" />
