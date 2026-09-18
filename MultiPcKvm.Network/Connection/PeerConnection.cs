@@ -16,7 +16,10 @@ namespace MultiPcKvm.Network.Connection
     ///
     /// UDP:
     /// - MouseMove
-    /// - MouseMoveDelta
+    ///
+    /// MouseMoveDelta:
+    /// - 로컬 InputRouter 전용
+    /// - 네트워크로 보내지 않는다.
     /// </summary>
     public class PeerConnection
     {
@@ -44,7 +47,7 @@ namespace MultiPcKvm.Network.Connection
 
 
         // =========================================================
-        // 상태
+        // 연결 상태
         // =========================================================
 
         public bool IsTcpConnected =>
@@ -62,12 +65,9 @@ namespace MultiPcKvm.Network.Connection
 
 
         // =========================================================
-        // 이벤트
+        // 수신 이벤트
         // =========================================================
 
-        /// <summary>
-        /// TCP 또는 UDP에서 메시지를 받으면 발생한다.
-        /// </summary>
         public event Action<InputMessage>? MessageReceived;
 
 
@@ -90,6 +90,7 @@ namespace MultiPcKvm.Network.Connection
             ComputerName = computerName;
             IpAddress = ipAddress;
 
+            // 실제 프로그램에서는 기본 UDP Port 사용
             Tcp =
                 new TcpTransport(_config);
 
@@ -97,10 +98,8 @@ namespace MultiPcKvm.Network.Connection
                 new UdpTransport(_config);
 
 
-            // -----------------------------------------------------
-            // TCP / UDP 메시지를 하나로 합친다.
-            // -----------------------------------------------------
-
+            // TCP / UDP에서 받은 메시지를
+            // PeerConnection 하나의 이벤트로 통합
             Tcp.MessageReceived +=
                 OnMessageReceived;
 
@@ -108,13 +107,7 @@ namespace MultiPcKvm.Network.Connection
                 OnMessageReceived;
 
 
-            // -----------------------------------------------------
-            // UDP 상대 PC를 미리 지정한다.
-            //
-            // 이렇게 하면 이 PC가 TCP 서버 역할만 하고 있어도
-            // 상대방의 UDP 메시지를 받을 준비가 된다.
-            // -----------------------------------------------------
-
+            // UDP 상대 Endpoint를 미리 설정
             Udp.SetRemoteEndpoint(
                 IpAddress,
                 _config.UdpPort);
@@ -128,7 +121,7 @@ namespace MultiPcKvm.Network.Connection
         /// <summary>
         /// TCP와 UDP의 수신 대기를 시작한다.
         ///
-        /// 두 PC 모두 프로그램 시작 시 호출하는 것을 권장한다.
+        /// 양쪽 PC 모두 실행하는 것을 권장한다.
         /// </summary>
         public void StartListening()
         {
@@ -141,18 +134,12 @@ namespace MultiPcKvm.Network.Connection
 
 
         // =========================================================
-        // 상대 PC에 연결
+        // 상대 PC 연결
         // =========================================================
 
         /// <summary>
-        /// 상대 PC에 TCP 연결을 시도하고
-        /// UDP 상대 Endpoint를 준비한다.
-        ///
-        /// 일반적으로:
-        /// - 양쪽 PC → StartListening()
-        /// - 연결을 시작하는 PC → ConnectAsync()
-        ///
-        /// 로 사용한다.
+        /// TCP 연결을 만들고
+        /// UDP의 상대 Endpoint를 설정한다.
         /// </summary>
         public async Task<bool> ConnectAsync()
         {
@@ -197,21 +184,21 @@ namespace MultiPcKvm.Network.Connection
 
         /// <summary>
         /// 메시지 종류에 따라
-        /// TCP 또는 UDP를 자동으로 선택한다.
+        /// TCP 또는 UDP를 자동 선택한다.
+        ///
+        /// MouseMoveDelta는 여기서 차단한다.
         /// </summary>
         public async Task SendAsync(
             InputMessage message)
         {
             switch (message.Type)
             {
-                // ---------------------------------------------
+                // -------------------------------------------------
                 // UDP
-                // 실시간 마우스 이동
-                // ---------------------------------------------
+                // 절대 좌표 마우스 이동만 전송
+                // -------------------------------------------------
 
                 case MessageType.MouseMove:
-
-                case MessageType.MouseMoveDelta:
 
                     await Udp.SendAsync(
                         message);
@@ -219,10 +206,9 @@ namespace MultiPcKvm.Network.Connection
                     break;
 
 
-                // ---------------------------------------------
+                // -------------------------------------------------
                 // TCP
-                // 상태가 중요한 입력
-                // ---------------------------------------------
+                // -------------------------------------------------
 
                 case MessageType.MouseButton:
 
@@ -236,6 +222,17 @@ namespace MultiPcKvm.Network.Connection
                     break;
 
 
+                // -------------------------------------------------
+                // 로컬 전용
+                // -------------------------------------------------
+
+                case MessageType.MouseMoveDelta:
+
+                    throw new InvalidOperationException(
+                        "MouseMoveDelta는 로컬 전용 메시지입니다. " +
+                        "PeerConnection을 통해 전송할 수 없습니다.");
+
+
                 default:
 
                     throw new ArgumentOutOfRangeException(
@@ -247,7 +244,7 @@ namespace MultiPcKvm.Network.Connection
 
 
         // =========================================================
-        // 메시지 수신
+        // 수신 이벤트
         // =========================================================
 
         private void OnMessageReceived(
@@ -263,12 +260,16 @@ namespace MultiPcKvm.Network.Connection
         // =========================================================
 
         /// <summary>
-        /// 현재 TCP/UDP 연결만 종료한다.
-        /// TCP 서버 Listen은 유지한다.
+        /// TCP/UDP의 상대방 연결만 종료한다.
+        ///
+        /// Listen은 유지한다.
         /// </summary>
         public void Disconnect()
         {
             Tcp.Disconnect();
+
+            // UDP는 Endpoint만 해제
+            // 소켓/ReceiveLoop는 유지
             Udp.Disconnect();
         }
 
@@ -278,12 +279,13 @@ namespace MultiPcKvm.Network.Connection
         // =========================================================
 
         /// <summary>
-        /// TCP/UDP의 수신 대기를 종료한다.
+        /// TCP와 UDP의 수신 대기를 완전히 종료한다.
         /// </summary>
         public void StopListening()
         {
             Tcp.StopListening();
-            Udp.Disconnect();
+
+            Udp.StopListening();
         }
     }
 }
