@@ -1,4 +1,4 @@
-﻿namespace MultiPcKvm.Common
+namespace MultiPcKvm.Common
 {
     // 두 PC가 주고받을 메시지의 "종류" 목록.
     //
@@ -17,6 +17,22 @@
         MouseMove = 1,      // 마우스가 움직였다        (Value1=X, Value2=Y)
         MouseButton = 2,    // 마우스 버튼을 누르거나 뗐다 (Value1=버튼번호, Value2=누름1/뗌0)
         KeyDown = 3,        // 키를 눌렀다              (Value1=키번호)
-        KeyUp = 4           // 키를 뗐다                (Value1=키번호)
+        KeyUp = 4,          // 키를 뗐다                (Value1=키번호)
+
+        // 마우스가 "얼마나" 움직였다        (Value1=가로 이동량, Value2=세로 이동량)
+        //
+        // MouseMove 와 뭐가 다른가:
+        //   MouseMove       = "(500, 300) 으로 가라"   ← 목적지
+        //   MouseMoveDelta  = "오른쪽으로 3, 아래로 1" ← 이동량
+        //
+        // 왜 둘 다 필요한가:
+        //   커서가 상대 PC에 가 있는 동안에는 내 PC의 커서를 한 자리에 묶어둔다.
+        //   그러면 내 화면 좌표는 의미가 없어지므로 이동량만 전달할 수 있다.
+        //
+        // 주의:
+        //   이 메시지는 내 PC 안에서만 쓴다 (가로채는 쪽 → 판단하는 쪽).
+        //   네트워크로 내보낼 때는 상대 화면 기준 좌표로 바꿔서 MouseMove 로 보낸다.
+        //   상대 PC는 자기 화면 좌표만 알면 되고, 내가 얼마나 움직였는지는 알 필요가 없다.
+        MouseMoveDelta = 5
     }
 }
