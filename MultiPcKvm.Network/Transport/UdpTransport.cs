@@ -12,17 +12,16 @@ namespace MultiPcKvm.Network.Transport
     /// <summary>
     /// ITransport의 UDP 구현체.
     ///
-    /// 현재 프로젝트에서 UDP는
-    /// 절대 좌표 MouseMove만 전송한다.
+    /// 현재 프로젝트에서는 절대 좌표 MouseMove만 UDP로 전송한다.
     ///
-    /// MouseMoveDelta는 로컬 InputRouter에서만 사용하는
-    /// 로컬 전용 데이터이므로 UDP로 전송하지 않는다.
+    /// MouseMoveDelta는 로컬 InputRouter 전용 데이터이므로
+    /// 네트워크로 전송하지 않는다.
     /// </summary>
     public class UdpTransport : ITransport
     {
         private readonly NetworkConfig _config;
 
-        // 기본 로컬 포트
+        // 실제 로컬 UDP 포트
         private int _localPort;
 
         // UDP 소켓
@@ -34,7 +33,7 @@ namespace MultiPcKvm.Network.Transport
         // ReceiveLoop 중복 실행 방지
         private bool _receiveLoopStarted;
 
-        // 현재 상대 PC
+        // 상대 PC Endpoint
         private IPEndPoint? _remoteEndPoint;
 
         private bool _hasRemoteEndPoint;
@@ -47,44 +46,38 @@ namespace MultiPcKvm.Network.Transport
 
         private bool _hasReceivedSequence;
 
-        // 송신 동시 실행 방지
+        // 여러 SendAsync 동시 실행 방지
         private readonly SemaphoreSlim _sendLock =
             new SemaphoreSlim(1, 1);
 
-        // 통계 로그용 Lock
+        // 통계 Lock
         private readonly object _statisticsLock =
             new object();
 
-        // 1초 단위 통계 출력 Timer
+        // 1초 단위 통계 출력
         private Timer? _statisticsTimer;
 
 
         // =========================================================
-        // 통계
+        // UDP 통계
         // =========================================================
 
         private long _sentPackets;
-
         private long _sendFailures;
-
         private long _receivedPackets;
-
         private long _estimatedLostPackets;
-
         private long _outOfOrderPackets;
-
         private long _invalidPackets;
-
         private long _rejectedPackets;
 
 
         // =========================================================
-        // UDP Packet
+        // UDP Packet 구조
         //
-        // [0~1]   Magic        2 byte
-        // [2]     Version      1 byte
-        // [3~6]   Sequence     4 byte
-        // [7~15]  InputMessage 9 byte
+        // [0~1]   Magic         2 byte
+        // [2]     Version       1 byte
+        // [3~6]   Sequence      4 byte
+        // [7~15]  InputMessage  9 byte
         //
         // 총 16 byte
         // =========================================================
@@ -99,16 +92,17 @@ namespace MultiPcKvm.Network.Transport
             7;
 
         private const int PacketSize =
-            PacketHeaderSize +
-            InputMessage.Size;
+            PacketHeaderSize + InputMessage.Size;
 
 
         public event Action<InputMessage>? MessageReceived;
 
 
         /// <summary>
-        /// UDP에서는 실제 TCP 연결 상태가 아니라
-        /// UDP 소켓 + 상대 Endpoint가 준비된 상태를 의미한다.
+        /// UDP에서는 TCP와 달리 실제 연결 상태를 확인할 수 없다.
+        ///
+        /// 여기서는 UDP 소켓이 존재하고
+        /// 상대 Endpoint가 설정되어 있으면 준비된 것으로 본다.
         /// </summary>
         public bool IsConnected =>
             _udpClient != null &&
@@ -119,17 +113,10 @@ namespace MultiPcKvm.Network.Transport
         // 생성자
         // =========================================================
 
-        /// <summary>
-        /// 실제 프로그램용 기본 생성자.
-        ///
-        /// 로컬 UDP 포트:
-        /// NetworkConfig.UdpPort
-        /// </summary>
         public UdpTransport()
             : this(new NetworkConfig())
         {
         }
-
 
         public UdpTransport(
             NetworkConfig config)
@@ -141,16 +128,14 @@ namespace MultiPcKvm.Network.Transport
         {
         }
 
-
         /// <summary>
-        /// 로컬 테스트용 생성자.
+        /// 로컬 UDP 포트를 직접 지정할 수 있는 생성자.
+        ///
+        /// 한 PC에서 두 개의 PeerConnection을 테스트할 때 사용한다.
         ///
         /// 예:
-        /// PC 한 대에서 UDP 객체 두 개를
-        /// 서로 테스트할 경우
-        ///
-        /// new UdpTransport(config, 45002)
-        /// new UdpTransport(config, 45003)
+        /// A = 45000
+        /// B = 45002
         /// </summary>
         public UdpTransport(
             NetworkConfig config,
@@ -170,7 +155,7 @@ namespace MultiPcKvm.Network.Transport
 
 
         // =========================================================
-        // 수신 시작
+        // UDP 수신 시작
         // =========================================================
 
         public void StartListening(int port)
@@ -183,7 +168,8 @@ namespace MultiPcKvm.Network.Transport
 
                 if (_udpClient != null)
                 {
-                    // 이미 다른 포트에 Bind된 경우
+                    // 이미 다른 포트에 Bind되어 있다면
+                    // 잘못된 재사용을 막는다.
                     if (_localPort != port)
                     {
                         throw new InvalidOperationException(
@@ -214,7 +200,7 @@ namespace MultiPcKvm.Network.Transport
 
 
         // =========================================================
-        // 상대 PC 설정
+        // 상대 Endpoint 설정
         // =========================================================
 
         public bool SetRemoteEndpoint(
@@ -244,8 +230,8 @@ namespace MultiPcKvm.Network.Transport
 
                 _hasRemoteEndPoint = true;
 
-                // 새로운 상대와 연결한 경우
-                // Sequence를 새로 시작한다.
+                // 새로운 상대를 지정했으므로
+                // 수신 Sequence를 새로 시작한다.
                 _hasReceivedSequence = false;
                 _lastReceivedSequence = 0;
 
@@ -262,7 +248,7 @@ namespace MultiPcKvm.Network.Transport
 
 
         // =========================================================
-        // UDP 대상 설정
+        // 상대 PC 설정
         // =========================================================
 
         public Task<bool> ConnectAsync(
@@ -275,10 +261,9 @@ namespace MultiPcKvm.Network.Transport
                     port,
                     nameof(port));
 
-                // 로컬 UDP 소켓 생성
+                // 로컬 UDP Socket이 없으면 만든다.
                 EnsureSocket(_localPort);
 
-                // 상대 PC 지정
                 bool success =
                     SetRemoteEndpoint(
                         ip,
@@ -290,8 +275,7 @@ namespace MultiPcKvm.Network.Transport
                 }
 
                 Console.WriteLine(
-                    $"UDP 대상 설정: " +
-                    $"{ip}:{port}");
+                    $"UDP 대상 설정: {ip}:{port}");
 
                 return Task.FromResult(true);
             }
@@ -306,7 +290,7 @@ namespace MultiPcKvm.Network.Transport
 
 
         // =========================================================
-        // UDP Socket 생성
+        // Socket 생성
         // =========================================================
 
         private void EnsureSocket(
@@ -321,13 +305,7 @@ namespace MultiPcKvm.Network.Transport
             _receiveCts =
                 new CancellationTokenSource();
 
-            // 지정된 로컬 포트에 Bind
-            //
-            // 기본 프로젝트:
-            // 45000
-            //
-            // 로컬 테스트에서는
-            // 생성자에서 다른 포트를 지정할 수 있다.
+            // 지정한 로컬 포트에 Bind
             _udpClient =
                 new UdpClient(localPort);
 
@@ -353,9 +331,9 @@ namespace MultiPcKvm.Network.Transport
 
             try
             {
-                // Windows에서 상대 UDP 포트가 닫혀 있을 때
-                // SIO_UDP_CONNRESET으로 ReceiveLoop가
-                // 비정상적으로 종료되는 문제를 방지한다.
+                // Windows에서 상대 UDP 포트가 닫혀 있을 경우
+                // SIO_UDP_CONNRESET으로 인해 수신 루프가
+                // 종료되는 문제를 방지한다.
                 _udpClient.Client.IOControl(
                     (IOControlCode)(-1744830452),
                     new byte[] { 0, 0, 0, 0 },
@@ -389,7 +367,6 @@ namespace MultiPcKvm.Network.Transport
             }
         }
 
-
         private void StopStatisticsTimer()
         {
             lock (_statisticsLock)
@@ -400,11 +377,6 @@ namespace MultiPcKvm.Network.Transport
         }
 
 
-        /// <summary>
-        /// 1초 동안 누적된 UDP 통계를 한 번만 출력한다.
-        ///
-        /// 마우스 이동 패킷마다 Console.WriteLine을 하지 않는다.
-        /// </summary>
         private void LogStatistics()
         {
             long sent =
@@ -509,13 +481,9 @@ namespace MultiPcKvm.Network.Transport
                     "UDP 상대 PC가 설정되지 않았습니다.");
             }
 
-            // -----------------------------------------------------
-            // 중요:
-            // MouseMoveDelta는 로컬 전용이다.
+            // UDP는 절대좌표 MouseMove만 전송한다.
             //
-            // 절대 좌표 MouseMove만 네트워크로 전송한다.
-            // -----------------------------------------------------
-
+            // MouseMoveDelta는 InputRouter에서만 사용한다.
             if (message.Type != MessageType.MouseMove)
             {
                 throw new InvalidOperationException(
@@ -523,13 +491,33 @@ namespace MultiPcKvm.Network.Transport
                     "MouseMoveDelta는 로컬 전용입니다.");
             }
 
-            byte[] packet =
-                CreatePacket(message);
-
             await _sendLock.WaitAsync();
 
             try
             {
+                // 중요:
+                // Sequence 생성과 실제 송신을 같은 Lock 안에서 수행한다.
+                //
+                // 이전:
+                // CreatePacket()
+                //     ↓
+                // _sendSequence++
+                //     ↓
+                // WaitAsync()
+                //
+                // 이 구조에서는 동시에 호출될 경우 경합 가능.
+                //
+                // 현재:
+                // WaitAsync()
+                //     ↓
+                // CreatePacket()
+                //     ↓
+                // SendAsync()
+                //
+                // 따라서 Sequence 순서와 실제 송신 순서가 맞는다.
+                byte[] packet =
+                    CreatePacket(message);
+
                 try
                 {
                     await _udpClient.SendAsync(
@@ -542,10 +530,10 @@ namespace MultiPcKvm.Network.Transport
                 }
                 catch (SocketException)
                 {
-                    // UDP 송신 실패는 발생할 수 있다.
+                    // UDP는 전송 실패가 발생할 수 있다.
                     //
-                    // 이 오류 때문에 TCP나 전체 연결을
-                    // 강제로 끊지는 않는다.
+                    // UDP 실패 때문에 TCP나 전체 연결을
+                    // 강제로 종료하지 않는다.
                     Interlocked.Increment(
                         ref _sendFailures);
                 }
@@ -592,6 +580,7 @@ namespace MultiPcKvm.Network.Transport
                 PacketHeaderSize,
                 InputMessage.Size);
 
+            // 반드시 Send Lock 안에서 실행됨
             _sendSequence++;
 
             return packet;
@@ -617,8 +606,7 @@ namespace MultiPcKvm.Network.Transport
                         await _udpClient.ReceiveAsync(
                             cancellationToken);
 
-                    // 상대 PC가 설정되지 않았다면
-                    // 아무 UDP 패킷도 처리하지 않는다.
+                    // 상대 Endpoint가 아직 없다면 무시
                     if (!_hasRemoteEndPoint ||
                         _remoteEndPoint == null)
                     {
@@ -628,7 +616,7 @@ namespace MultiPcKvm.Network.Transport
                         continue;
                     }
 
-                    // 지정한 상대가 아니면 거부
+                    // 우리가 지정한 상대 PC인지 확인
                     if (!IsExpectedRemote(
                             result.RemoteEndPoint))
                     {
@@ -638,7 +626,6 @@ namespace MultiPcKvm.Network.Transport
                         continue;
                     }
 
-                    // 패킷 검증
                     if (!TryParsePacket(
                             result.Buffer,
                             out uint sequence,
@@ -650,7 +637,6 @@ namespace MultiPcKvm.Network.Transport
                         continue;
                     }
 
-                    // Sequence 검사
                     if (!ValidateSequence(sequence))
                     {
                         continue;
@@ -666,8 +652,8 @@ namespace MultiPcKvm.Network.Transport
                     }
                     catch (Exception ex)
                     {
-                        // 이벤트 처리 오류가
-                        // ReceiveLoop를 죽이지 않도록 한다.
+                        // 메시지 처리 코드의 예외가
+                        // UDP ReceiveLoop까지 죽이지 않도록 한다.
                         Console.WriteLine(
                             $"UDP 메시지 처리 오류: {ex.Message}");
                     }
@@ -679,11 +665,10 @@ namespace MultiPcKvm.Network.Transport
             }
             catch (ObjectDisposedException)
             {
-                // 소켓 종료 과정
+                // 종료 과정
             }
             catch (SocketException ex)
             {
-                // 소켓 종료가 아닌 실제 오류만 통계로 기록
                 if (!cancellationToken.IsCancellationRequested)
                 {
                     Console.WriteLine(
@@ -733,11 +718,10 @@ namespace MultiPcKvm.Network.Transport
             sequence = 0;
             message = default;
 
-            // 전체 패킷 길이 확인
             if (data.Length != PacketSize)
                 return false;
 
-            // Magic 확인
+            // Magic
             ushort magic =
                 BinaryPrimitives.ReadUInt16LittleEndian(
                     data.AsSpan(0, 2));
@@ -745,16 +729,16 @@ namespace MultiPcKvm.Network.Transport
             if (magic != PacketMagic)
                 return false;
 
-            // Version 확인
+            // Version
             if (data[2] != PacketVersion)
                 return false;
 
-            // Sequence 읽기
+            // Sequence
             sequence =
                 BinaryPrimitives.ReadUInt32LittleEndian(
                     data.AsSpan(3, 4));
 
-            // InputMessage 부분 추출
+            // InputMessage
             byte[] messageBytes =
                 new byte[InputMessage.Size];
 
@@ -765,7 +749,7 @@ namespace MultiPcKvm.Network.Transport
                 0,
                 InputMessage.Size);
 
-            // MessageType 확인
+            // MessageType 검증
             byte rawType =
                 messageBytes[0];
 
@@ -787,13 +771,7 @@ namespace MultiPcKvm.Network.Transport
                 return false;
             }
 
-            // -----------------------------------------------------
-            // 중요:
-            // 네트워크 UDP는 절대 좌표 MouseMove만 허용.
-            //
-            // MouseMoveDelta는 로컬 전용.
-            // -----------------------------------------------------
-
+            // UDP에서는 MouseMove만 허용
             if (message.Type != MessageType.MouseMove)
                 return false;
 
@@ -819,7 +797,7 @@ namespace MultiPcKvm.Network.Transport
                 return true;
             }
 
-            // 중복 / 오래된 패킷
+            // 오래된 패킷 / 중복 패킷
             if (!IsSequenceNewer(
                     sequence,
                     _lastReceivedSequence))
@@ -830,12 +808,10 @@ namespace MultiPcKvm.Network.Transport
                 return false;
             }
 
-            // 다음에 와야 하는 번호
+            // 다음에 기대하는 Sequence
             uint expected =
                 _lastReceivedSequence + 1;
 
-            // 번호 사이가 벌어졌다면
-            // 그만큼 유실되었을 가능성이 있다.
             if (sequence != expected)
             {
                 uint lostCount =
@@ -872,17 +848,13 @@ namespace MultiPcKvm.Network.Transport
 
 
         // =========================================================
-        // 연결 해제
+        // 상대 Endpoint만 해제
         // =========================================================
 
-        /// <summary>
-        /// 현재 상대 Endpoint만 해제한다.
-        ///
-        /// UDP 소켓과 ReceiveLoop는 유지한다.
-        /// TCP의 Disconnect()와 같은 개념이다.
-        /// </summary>
         public void Disconnect()
         {
+            // UDP Socket은 계속 살아있고
+            // 상대 Endpoint만 제거한다.
             _remoteEndPoint = null;
             _hasRemoteEndPoint = false;
 
@@ -892,12 +864,9 @@ namespace MultiPcKvm.Network.Transport
 
 
         // =========================================================
-        // UDP Listen 종료
+        // UDP Listen 완전 종료
         // =========================================================
 
-        /// <summary>
-        /// UDP 소켓과 ReceiveLoop를 종료한다.
-        /// </summary>
         public void StopListening()
         {
             try
@@ -933,7 +902,7 @@ namespace MultiPcKvm.Network.Transport
 
 
         // =========================================================
-        // 포트 검증
+        // Port 검증
         // =========================================================
 
         private static void ValidatePort(

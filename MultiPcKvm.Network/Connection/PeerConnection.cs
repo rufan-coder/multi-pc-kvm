@@ -25,6 +25,12 @@ namespace MultiPcKvm.Network.Connection
     {
         private readonly NetworkConfig _config;
 
+        // 실제로 접속할 상대 TCP 포트
+        private readonly int _remoteTcpPort;
+
+        // 실제로 접속할 상대 UDP 포트
+        private readonly int _remoteUdpPort;
+
 
         // =========================================================
         // 상대 PC 정보
@@ -47,7 +53,7 @@ namespace MultiPcKvm.Network.Connection
 
 
         // =========================================================
-        // 연결 상태
+        // 상태
         // =========================================================
 
         public bool IsTcpConnected =>
@@ -56,50 +62,129 @@ namespace MultiPcKvm.Network.Connection
         public bool IsUdpReady =>
             Udp.IsConnected;
 
-        /// <summary>
-        /// TCP와 UDP가 모두 준비된 상태.
-        /// </summary>
         public bool IsConnected =>
             IsTcpConnected &&
             IsUdpReady;
 
 
         // =========================================================
-        // 수신 이벤트
+        // 이벤트
         // =========================================================
 
         public event Action<InputMessage>? MessageReceived;
 
 
         // =========================================================
-        // 생성자
+        // 일반 생성자
         // =========================================================
 
+        /// <summary>
+        /// 실제 두 PC가 통신하는 기본 생성자.
+        ///
+        /// 상대 TCP/UDP 포트는 NetworkConfig의
+        /// TcpPort / UdpPort를 사용한다.
+        /// </summary>
         public PeerConnection(
             NetworkConfig config,
             Guid deviceId,
             string computerName,
             string ipAddress)
+            : this(
+                config,
+                deviceId,
+                computerName,
+                ipAddress,
+                config?.TcpPort
+                ?? throw new ArgumentNullException(
+                    nameof(config)),
+                config?.UdpPort
+                ?? throw new ArgumentNullException(
+                    nameof(config)))
+        {
+        }
+
+
+        // =========================================================
+        // 테스트용 생성자
+        // =========================================================
+
+        /// <summary>
+        /// 상대 PC의 TCP/UDP 포트를 별도로 지정한다.
+        ///
+        /// 이 생성자를 이용하면 같은 PC에서
+        /// 서로 다른 포트를 사용하여
+        /// 두 개의 PeerConnection을 테스트할 수 있다.
+        ///
+        /// 예:
+        ///
+        /// Peer A
+        /// Local  : TCP/UDP 45000
+        /// Remote : TCP/UDP 45002
+        ///
+        /// Peer B
+        /// Local  : TCP/UDP 45002
+        /// Remote : TCP/UDP 45000
+        /// </summary>
+        public PeerConnection(
+            NetworkConfig config,
+            Guid deviceId,
+            string computerName,
+            string ipAddress,
+            int remoteTcpPort,
+            int remoteUdpPort)
         {
             _config =
                 config
                 ?? throw new ArgumentNullException(
                     nameof(config));
 
-            DeviceId = deviceId;
-            ComputerName = computerName;
-            IpAddress = ipAddress;
+            ValidatePort(
+                remoteTcpPort,
+                nameof(remoteTcpPort));
 
-            // 실제 프로그램에서는 기본 UDP Port 사용
+            ValidatePort(
+                remoteUdpPort,
+                nameof(remoteUdpPort));
+
+            DeviceId = deviceId;
+
+            ComputerName =
+                computerName
+                ?? string.Empty;
+
+            IpAddress =
+                ipAddress
+                ?? throw new ArgumentNullException(
+                    nameof(ipAddress));
+
+            _remoteTcpPort =
+                remoteTcpPort;
+
+            _remoteUdpPort =
+                remoteUdpPort;
+
+
+            // -----------------------------------------------------
+            // Transport 생성
+            //
+            // Transport의 Local Port는
+            // NetworkConfig에서 결정한다.
+            // -----------------------------------------------------
+
             Tcp =
-                new TcpTransport(_config);
+                new TcpTransport(
+                    _config);
 
             Udp =
-                new UdpTransport(_config);
+                new UdpTransport(
+                    _config);
 
 
-            // TCP / UDP에서 받은 메시지를
+            // -----------------------------------------------------
+            // TCP / UDP 메시지를
             // PeerConnection 하나의 이벤트로 통합
+            // -----------------------------------------------------
+
             Tcp.MessageReceived +=
                 OnMessageReceived;
 
@@ -107,21 +192,28 @@ namespace MultiPcKvm.Network.Connection
                 OnMessageReceived;
 
 
+            // -----------------------------------------------------
             // UDP 상대 Endpoint를 미리 설정
+            //
+            // ConnectAsync()를 실행하지 않아도
+            // 수신 준비 후 상대 주소를 알 수 있도록 한다.
+            // -----------------------------------------------------
+
             Udp.SetRemoteEndpoint(
                 IpAddress,
-                _config.UdpPort);
+                _remoteUdpPort);
         }
 
 
         // =========================================================
-        // 수신 대기 시작
+        // 수신 대기
         // =========================================================
 
         /// <summary>
-        /// TCP와 UDP의 수신 대기를 시작한다.
+        /// TCP와 UDP의 수신을 시작한다.
         ///
-        /// 양쪽 PC 모두 실행하는 것을 권장한다.
+        /// 두 PC 모두 StartListening()을
+        /// 호출하는 구조를 사용한다.
         /// </summary>
         public void StartListening()
         {
@@ -139,7 +231,7 @@ namespace MultiPcKvm.Network.Connection
 
         /// <summary>
         /// TCP 연결을 만들고
-        /// UDP의 상대 Endpoint를 설정한다.
+        /// UDP 상대 Endpoint를 설정한다.
         /// </summary>
         public async Task<bool> ConnectAsync()
         {
@@ -150,7 +242,7 @@ namespace MultiPcKvm.Network.Connection
             bool tcpConnected =
                 await Tcp.ConnectAsync(
                     IpAddress,
-                    _config.TcpPort);
+                    _remoteTcpPort);
 
             if (!tcpConnected)
             {
@@ -165,7 +257,7 @@ namespace MultiPcKvm.Network.Connection
             bool udpReady =
                 await Udp.ConnectAsync(
                     IpAddress,
-                    _config.UdpPort);
+                    _remoteUdpPort);
 
             if (!udpReady)
             {
@@ -184,9 +276,10 @@ namespace MultiPcKvm.Network.Connection
 
         /// <summary>
         /// 메시지 종류에 따라
-        /// TCP 또는 UDP를 자동 선택한다.
+        /// TCP 또는 UDP를 선택한다.
         ///
-        /// MouseMoveDelta는 여기서 차단한다.
+        /// MouseMoveDelta는 로컬 전용이므로
+        /// 네트워크로 전송하지 않는다.
         /// </summary>
         public async Task SendAsync(
             InputMessage message)
@@ -195,7 +288,7 @@ namespace MultiPcKvm.Network.Connection
             {
                 // -------------------------------------------------
                 // UDP
-                // 절대 좌표 마우스 이동만 전송
+                // 절대 좌표 MouseMove만 전송
                 // -------------------------------------------------
 
                 case MessageType.MouseMove:
@@ -223,14 +316,14 @@ namespace MultiPcKvm.Network.Connection
 
 
                 // -------------------------------------------------
-                // 로컬 전용
+                // Local Only
                 // -------------------------------------------------
 
                 case MessageType.MouseMoveDelta:
 
                     throw new InvalidOperationException(
                         "MouseMoveDelta는 로컬 전용 메시지입니다. " +
-                        "PeerConnection을 통해 전송할 수 없습니다.");
+                        "네트워크로 전송할 수 없습니다.");
 
 
                 default:
@@ -244,7 +337,7 @@ namespace MultiPcKvm.Network.Connection
 
 
         // =========================================================
-        // 수신 이벤트
+        // 메시지 수신
         // =========================================================
 
         private void OnMessageReceived(
@@ -256,11 +349,17 @@ namespace MultiPcKvm.Network.Connection
 
 
         // =========================================================
-        // 현재 연결 종료
+        // 연결 종료
         // =========================================================
 
         /// <summary>
-        /// TCP/UDP의 상대방 연결만 종료한다.
+        /// 상대 PC와의 현재 연결만 해제한다.
+        ///
+        /// TCP:
+        /// 현재 TCP 연결만 종료
+        ///
+        /// UDP:
+        /// 상대 Endpoint만 해제
         ///
         /// Listen은 유지한다.
         /// </summary>
@@ -268,8 +367,6 @@ namespace MultiPcKvm.Network.Connection
         {
             Tcp.Disconnect();
 
-            // UDP는 Endpoint만 해제
-            // 소켓/ReceiveLoop는 유지
             Udp.Disconnect();
         }
 
@@ -279,13 +376,31 @@ namespace MultiPcKvm.Network.Connection
         // =========================================================
 
         /// <summary>
-        /// TCP와 UDP의 수신 대기를 완전히 종료한다.
+        /// TCP/UDP의 수신 대기를 완전히 종료한다.
         /// </summary>
         public void StopListening()
         {
             Tcp.StopListening();
 
             Udp.StopListening();
+        }
+
+
+        // =========================================================
+        // Port 검증
+        // =========================================================
+
+        private static void ValidatePort(
+            int port,
+            string parameterName)
+        {
+            if (port < 1 || port > 65535)
+            {
+                throw new ArgumentOutOfRangeException(
+                    parameterName,
+                    port,
+                    "포트 번호는 1~65535 범위여야 합니다.");
+            }
         }
     }
 }
