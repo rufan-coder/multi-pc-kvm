@@ -46,6 +46,16 @@ namespace MultiPcKvm.Network.Discovery
             {
                 _udpClient = new UdpClient();
 
+                _udpClient.EnableBroadcast = true;
+
+                // Windows 전용:
+                // UDP Broadcast 후 상대 포트가 닫혀 있어도
+                // SIO_UDP_CONNRESET 때문에 소켓이 망가지는 것을 방지
+                _udpClient.Client.IOControl(
+                    (IOControlCode)(-1744830452),
+                    new byte[] { 0, 0, 0, 0 },
+                    null);
+
                 // 브로드캐스트 허용
                 _udpClient.EnableBroadcast = true;
 

@@ -10,48 +10,67 @@ using System.Threading.Tasks;
 
 namespace MultiPcKvm.Network.Transport
 {
-    // ITransport의 TCP 구현체
-    //
-    // 역할:
-    // 1. 다른 PC에 TCP 접속
-    // 2. 다른 PC의 접속을 기다림
-    // 3. InputMessage를 9바이트로 만들어 전송
-    // 4. 받은 9바이트를 InputMessage로 복원
+    /// <summary>
+    /// Common의 ITransport를 TCP로 구현한 클래스.
+    ///
+    /// 역할
+    /// 1. TCP 서버를 열고 다른 PC의 접속을 기다린다.
+    /// 2. 다른 PC에 TCP로 접속한다.
+    /// 3. InputMessage를 전송한다.
+    /// 4. InputMessage를 수신한다.
+    ///
+    /// 중요:
+    /// Disconnect()는 "현재 연결"만 종료한다.
+    /// StopListening()은 "서버 대기"만 종료한다.
+    /// </summary>
     public class TcpTransport : ITransport
     {
-        // 클라이언트 연결 객체
+        // 현재 연결된 상대 PC
         private TcpClient? _client;
 
-        // 실제 데이터를 주고받는 스트림
+        // 현재 연결의 데이터 스트림
         private NetworkStream? _stream;
 
-        // 서버 역할을 할 때 사용
+        // 서버 소켓
         private TcpListener? _listener;
 
-        // ReceiveLoop를 종료하기 위한 취소 토큰
-        private CancellationTokenSource? _cts;
+        // 연결(ReceiveLoop) 전용 취소 토큰
+        private CancellationTokenSource? _connectionCts;
 
-        // 동시에 여러 SendAsync가 실행되는 것을 방지
-        private readonly SemaphoreSlim _sendLock = new SemaphoreSlim(1, 1);
+        // 서버(AcceptLoop) 전용 취소 토큰
+        private CancellationTokenSource? _listenCts;
+
+        // 여러 SendAsync가 동시에 실행되는 것을 방지
+        private readonly SemaphoreSlim _sendLock =
+            new SemaphoreSlim(1, 1);
 
         public event Action<InputMessage>? MessageReceived;
 
+        /// <summary>
+        /// 현재 다른 PC와 연결되어 있는지 여부
+        /// </summary>
         public bool IsConnected =>
-            _client?.Connected == true && _stream != null;
+            _client?.Connected == true &&
+            _stream != null;
 
-        // ---------------------------------------------------------
-        // 서버 역할
-        // 다른 PC가 이 PC에 접속하기를 기다린다.
-        // ---------------------------------------------------------
+
+        // =========================================================
+        // 서버 시작
+        // =========================================================
+
+        /// <summary>
+        /// 지정한 포트에서 다른 PC의 접속을 기다린다.
+        /// </summary>
         public void StartListening(int port)
         {
-            // 이미 서버가 실행 중이면 무시
+            // 이미 서버가 실행 중이면 다시 만들지 않는다.
             if (_listener != null)
                 return;
 
             try
             {
-                _cts = new CancellationTokenSource();
+                _listenCts =
+                    new CancellationTokenSource();
 
                 _listener = new TcpListener(
                     IPAddress.Any,
@@ -59,86 +78,62 @@ namespace MultiPcKvm.Network.Transport
 
                 _listener.Start();
 
-                // 비동기로 접속 대기
-                _ = AcceptClientAsync(_cts.Token);
+                Console.WriteLine(
+                    $"TCP 서버 대기 시작: {port}");
+
+                // 접속 대기를 비동기로 실행
+                _ = AcceptClientAsync(
+                    _listener,
+                    _listenCts.Token);
             }
             catch (Exception ex)
             {
                 Console.WriteLine(
                     $"TCP 서버 시작 실패: {ex.Message}");
+
+                StopListening();
             }
         }
 
-        // 실제 접속을 기다리는 부분
-        private async Task AcceptClientAsync(
-            CancellationToken cancellationToken)
-        {
-            try
-            {
-                while (!cancellationToken.IsCancellationRequested)
-                {
-                    TcpClient client =
-                        await _listener!.AcceptTcpClientAsync();
 
-                    // 현재는 TcpTransport 하나당
-                    // 한 개의 연결만 관리하는 구조로 시작한다.
-                    if (IsConnected)
-                    {
-                        client.Close();
-                        continue;
-                    }
+        // =========================================================
+        // 클라이언트 접속
+        // =========================================================
 
-                    _client = client;
-                    _stream = client.GetStream();
-
-                    Console.WriteLine(
-                        "TCP 클라이언트가 연결되었습니다.");
-
-                    // 받은 데이터 감시 시작
-                    _ = ReceiveLoopAsync(
-                        _stream,
-                        cancellationToken);
-                }
-            }
-            catch (ObjectDisposedException)
-            {
-                // 서버 종료 시 정상적으로 발생할 수 있음
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine(
-                    $"TCP 서버 오류: {ex.Message}");
-            }
-        }
-
-        // ---------------------------------------------------------
-        // 클라이언트 역할
-        // 상대 PC에 TCP로 접속한다.
-        // ---------------------------------------------------------
+        /// <summary>
+        /// 상대 PC에 TCP로 접속한다.
+        /// </summary>
         public async Task<bool> ConnectAsync(
             string ip,
             int port)
         {
             try
             {
-                // 기존 연결이 있다면 먼저 정리
+                // 주의:
+                // 여기서 Disconnect()를 호출하면 안 된다.
+                //
+                // Disconnect()는 연결만 끊도록 수정했기 때문에
+                // 서버(Listen)는 유지된다.
+
                 Disconnect();
 
-                _cts = new CancellationTokenSource();
+                _connectionCts =
+                    new CancellationTokenSource();
 
-                _client = new TcpClient();
+                TcpClient client = new TcpClient();
 
-                await _client.ConnectAsync(ip, port);
+                await client.ConnectAsync(ip, port);
 
-                _stream = _client.GetStream();
+                _client = client;
+                _stream = client.GetStream();
 
                 Console.WriteLine(
                     $"TCP 연결 성공: {ip}:{port}");
 
-                // 받은 데이터 감시 시작
+                // 연결된 상대방의 메시지 수신 시작
                 _ = ReceiveLoopAsync(
                     _stream,
-                    _cts.Token);
+                    _connectionCts.Token);
 
                 return true;
             }
@@ -153,18 +148,82 @@ namespace MultiPcKvm.Network.Transport
             }
         }
 
-        // ---------------------------------------------------------
+
+        // =========================================================
+        // 서버의 접속 처리
+        // =========================================================
+
+        private async Task AcceptClientAsync(
+            TcpListener listener,
+            CancellationToken cancellationToken)
+        {
+            try
+            {
+                while (!cancellationToken.IsCancellationRequested)
+                {
+                    TcpClient client =
+                        await listener.AcceptTcpClientAsync();
+
+                    // 이미 다른 PC와 연결되어 있으면
+                    // 현재 구조에서는 새 연결을 받지 않는다.
+                    if (IsConnected)
+                    {
+                        client.Close();
+                        continue;
+                    }
+
+                    _connectionCts =
+                        new CancellationTokenSource();
+
+                    _client = client;
+                    _stream = client.GetStream();
+
+                    Console.WriteLine(
+                        "TCP 클라이언트 연결 성공");
+
+                    // 연결된 상대방의 메시지 수신 시작
+                    _ = ReceiveLoopAsync(
+                        _stream,
+                        _connectionCts.Token);
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+                // StopListening()에서 정상적으로 발생 가능
+            }
+            catch (SocketException)
+            {
+                // 서버 소켓을 닫을 때 발생 가능
+            }
+            catch (OperationCanceledException)
+            {
+                // 정상적인 서버 종료 과정
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine(
+                    $"TCP 서버 오류: {ex.Message}");
+            }
+        }
+
+
+        // =========================================================
         // 메시지 전송
-        // ---------------------------------------------------------
-        public async Task SendAsync(InputMessage message)
+        // =========================================================
+
+        public async Task SendAsync(
+            InputMessage message)
         {
             if (!IsConnected || _stream == null)
+            {
                 throw new InvalidOperationException(
                     "TCP 연결이 되어 있지 않습니다.");
+            }
 
             // InputMessage → 9바이트
             byte[] data = message.ToBytes();
 
+            // 동시에 여러 SendAsync가 실행되는 것을 방지
             await _sendLock.WaitAsync();
 
             try
@@ -180,16 +239,17 @@ namespace MultiPcKvm.Network.Transport
             }
         }
 
-        // ---------------------------------------------------------
-        // 데이터 수신
-        // TCP는 한 번 Read했다고 9바이트가 전부 들어온다는
-        // 보장이 없기 때문에 반드시 9바이트를 모아서 읽는다.
-        // ---------------------------------------------------------
+
+        // =========================================================
+        // 메시지 수신
+        // =========================================================
+
         private async Task ReceiveLoopAsync(
             NetworkStream stream,
             CancellationToken cancellationToken)
         {
-            byte[] buffer = new byte[InputMessage.Size];
+            byte[] buffer =
+                new byte[InputMessage.Size];
 
             try
             {
@@ -197,16 +257,20 @@ namespace MultiPcKvm.Network.Transport
                 {
                     int received = 0;
 
-                    // 정확히 9바이트가 될 때까지 계속 읽는다.
+                    // TCP는 한 번 읽는다고
+                    // 9바이트가 전부 들어온다는 보장이 없다.
+                    //
+                    // 따라서 9바이트가 될 때까지 반복해서 읽는다.
                     while (received < InputMessage.Size)
                     {
-                        int count = await stream.ReadAsync(
-                            buffer,
-                            received,
-                            InputMessage.Size - received,
-                            cancellationToken);
+                        int count =
+                            await stream.ReadAsync(
+                                buffer,
+                                received,
+                                InputMessage.Size - received,
+                                cancellationToken);
 
-                        // 0이면 상대방이 연결을 끊은 것
+                        // 0이면 상대방이 연결을 종료한 것
                         if (count == 0)
                         {
                             Disconnect();
@@ -220,18 +284,22 @@ namespace MultiPcKvm.Network.Transport
                     InputMessage message =
                         InputMessage.FromBytes(buffer);
 
-                    // 메시지 도착 알림
+                    // 수신 이벤트 발생
                     MessageReceived?.Invoke(message);
                 }
             }
             catch (OperationCanceledException)
             {
-                // 정상적인 종료
+                // 연결 종료 과정에서 정상 발생
             }
             catch (IOException)
             {
-                // 네트워크 연결 종료
+                // 네트워크 연결이 끊어진 경우
                 Disconnect();
+            }
+            catch (ObjectDisposedException)
+            {
+                // 스트림 종료 과정
             }
             catch (Exception ex)
             {
@@ -242,36 +310,76 @@ namespace MultiPcKvm.Network.Transport
             }
         }
 
-        // ---------------------------------------------------------
-        // 연결 종료
-        // ---------------------------------------------------------
+
+        // =========================================================
+        // 연결만 종료
+        // =========================================================
+
+        /// <summary>
+        /// 현재 연결된 상대 PC와의 연결만 종료한다.
+        ///
+        /// 중요:
+        /// 서버 Listen은 종료하지 않는다.
+        /// </summary>
         public void Disconnect()
         {
             try
             {
-                _cts?.Cancel();
+                // 현재 연결의 ReceiveLoop만 취소
+                _connectionCts?.Cancel();
 
                 _stream?.Close();
                 _stream?.Dispose();
 
                 _client?.Close();
                 _client?.Dispose();
-
-                _listener?.Stop();
             }
             catch
             {
-                // 종료 과정의 예외는 무시
+                // 종료 중 발생한 예외는 무시
             }
             finally
             {
                 _stream = null;
                 _client = null;
+
+                _connectionCts?.Dispose();
+                _connectionCts = null;
+            }
+        }
+
+
+        // =========================================================
+        // 서버만 종료
+        // =========================================================
+
+        /// <summary>
+        /// TCP 서버 대기 상태만 종료한다.
+        ///
+        /// 현재 연결된 상대 PC와의 연결 종료와는 별개다.
+        /// </summary>
+        public void StopListening()
+        {
+            try
+            {
+                // 서버 AcceptLoop만 취소
+                _listenCts?.Cancel();
+
+                // 서버 소켓 종료
+                _listener?.Stop();
+            }
+            catch
+            {
+                // 종료 중 발생한 예외는 무시
+            }
+            finally
+            {
                 _listener = null;
 
-                _cts?.Dispose();
-                _cts = null;
+                _listenCts?.Dispose();
+                _listenCts = null;
             }
         }
     }
 }
+
