@@ -629,7 +629,7 @@ namespace MultiPcKvm.Network.Transport
                         // 소켓 종료
                         break;
                     }
-                    catch (SocketException ex)
+                    catch (SocketException)
                     {
                         if (cancellationToken.IsCancellationRequested)
                             break;
