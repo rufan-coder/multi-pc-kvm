@@ -592,70 +592,155 @@ namespace MultiPcKvm.Network.Transport
         // =========================================================
 
         private async Task ReceiveLoopAsync(
-            CancellationToken cancellationToken)
+     CancellationToken cancellationToken)
         {
             if (_udpClient == null)
                 return;
 
             try
             {
-                while (
-                    !cancellationToken.IsCancellationRequested)
+                while (!cancellationToken.IsCancellationRequested)
                 {
-                    UdpReceiveResult result =
-                        await _udpClient.ReceiveAsync(
-                            cancellationToken);
-
-                    // 상대 Endpoint가 아직 없다면 무시
-                    if (!_hasRemoteEndPoint ||
-                        _remoteEndPoint == null)
-                    {
-                        Interlocked.Increment(
-                            ref _rejectedPackets);
-
-                        continue;
-                    }
-
-                    // 우리가 지정한 상대 PC인지 확인
-                    if (!IsExpectedRemote(
-                            result.RemoteEndPoint))
-                    {
-                        Interlocked.Increment(
-                            ref _rejectedPackets);
-
-                        continue;
-                    }
-
-                    if (!TryParsePacket(
-                            result.Buffer,
-                            out uint sequence,
-                            out InputMessage message))
-                    {
-                        Interlocked.Increment(
-                            ref _invalidPackets);
-
-                        continue;
-                    }
-
-                    if (!ValidateSequence(sequence))
-                    {
-                        continue;
-                    }
-
-                    Interlocked.Increment(
-                        ref _receivedPackets);
+                    UdpReceiveResult result;
 
                     try
                     {
-                        MessageReceived?.Invoke(
-                            message);
+                        // -------------------------------------------------
+                        // UDP 데이터 하나 수신
+                        // -------------------------------------------------
+
+                        result =
+                            await _udpClient.ReceiveAsync(
+                                cancellationToken);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // 정상 종료
+                        break;
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        // 소켓 종료
+                        break;
+                    }
+                    catch (SocketException ex)
+                    {
+                        // 소켓 자체의 문제
+                        //
+                        // 정상 종료 과정이 아니라면 기록은 남기되
+                        // 가능하면 ReceiveLoop는 계속 유지한다.
+                        if (!cancellationToken.IsCancellationRequested)
+                        {
+                            Console.WriteLine(
+                                $"UDP 소켓 오류: {ex.Message}");
+                        }
+
+                        continue;
+                    }
+
+
+                    // =====================================================
+                    // 여기부터는 "패킷 하나" 처리 영역
+                    //
+                    // 이 영역에서 무슨 일이 생겨도
+                    // 다음 패킷을 계속 받을 수 있어야 한다.
+                    // =====================================================
+
+                    try
+                    {
+                        // -------------------------------------------------
+                        // 상대 Endpoint 검사
+                        // -------------------------------------------------
+
+                        if (!_hasRemoteEndPoint ||
+                            _remoteEndPoint == null)
+                        {
+                            Interlocked.Increment(
+                                ref _rejectedPackets);
+
+                            continue;
+                        }
+
+
+                        // -------------------------------------------------
+                        // 지정된 상대 PC인지 확인
+                        // -------------------------------------------------
+
+                        if (!IsExpectedRemote(
+                                result.RemoteEndPoint))
+                        {
+                            Interlocked.Increment(
+                                ref _rejectedPackets);
+
+                            continue;
+                        }
+
+
+                        // -------------------------------------------------
+                        // 패킷 파싱
+                        // -------------------------------------------------
+
+                        if (!TryParsePacket(
+                                result.Buffer,
+                                out uint sequence,
+                                out InputMessage message))
+                        {
+                            Interlocked.Increment(
+                                ref _invalidPackets);
+
+                            continue;
+                        }
+
+
+                        // -------------------------------------------------
+                        // Sequence 검사
+                        // -------------------------------------------------
+
+                        if (!ValidateSequence(sequence))
+                        {
+                            continue;
+                        }
+
+
+                        // -------------------------------------------------
+                        // 정상 수신
+                        // -------------------------------------------------
+
+                        Interlocked.Increment(
+                            ref _receivedPackets);
+
+
+                        // -------------------------------------------------
+                        // 메시지 처리
+                        // -------------------------------------------------
+
+                        try
+                        {
+                            MessageReceived?.Invoke(
+                                message);
+                        }
+                        catch (Exception ex)
+                        {
+                            // 메시지 처리 오류는
+                            // 네트워크 수신 루프를 죽이지 않는다.
+                            Console.WriteLine(
+                                $"UDP 메시지 처리 오류: {ex.Message}");
+                        }
                     }
                     catch (Exception ex)
                     {
-                        // 메시지 처리 코드의 예외가
-                        // UDP ReceiveLoop까지 죽이지 않도록 한다.
+                        // -------------------------------------------------
+                        // 패킷 하나 처리 중 예상하지 못한 오류가 나더라도
+                        // 해당 패킷만 버리고 다음 패킷을 계속 받는다.
+                        // -------------------------------------------------
+
+                        Interlocked.Increment(
+                            ref _invalidPackets);
+
                         Console.WriteLine(
-                            $"UDP 메시지 처리 오류: {ex.Message}");
+                            $"UDP 패킷 처리 오류: {ex.Message}");
+
+                        continue;
                     }
                 }
             }
@@ -665,20 +750,7 @@ namespace MultiPcKvm.Network.Transport
             }
             catch (ObjectDisposedException)
             {
-                // 종료 과정
-            }
-            catch (SocketException ex)
-            {
-                if (!cancellationToken.IsCancellationRequested)
-                {
-                    Console.WriteLine(
-                        $"UDP 소켓 오류: {ex.Message}");
-                }
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine(
-                    $"UDP 수신 오류: {ex.Message}");
+                // 정상적인 소켓 종료 과정
             }
             finally
             {
@@ -711,71 +783,100 @@ namespace MultiPcKvm.Network.Transport
         // =========================================================
 
         private bool TryParsePacket(
-            byte[] data,
-            out uint sequence,
-            out InputMessage message)
+    byte[] data,
+    out uint sequence,
+    out InputMessage message)
         {
             sequence = 0;
             message = default;
 
-            if (data.Length != PacketSize)
-                return false;
-
-            // Magic
-            ushort magic =
-                BinaryPrimitives.ReadUInt16LittleEndian(
-                    data.AsSpan(0, 2));
-
-            if (magic != PacketMagic)
-                return false;
-
-            // Version
-            if (data[2] != PacketVersion)
-                return false;
-
-            // Sequence
-            sequence =
-                BinaryPrimitives.ReadUInt32LittleEndian(
-                    data.AsSpan(3, 4));
-
-            // InputMessage
-            byte[] messageBytes =
-                new byte[InputMessage.Size];
-
-            Buffer.BlockCopy(
-                data,
-                PacketHeaderSize,
-                messageBytes,
-                0,
-                InputMessage.Size);
-
-            // MessageType 검증
-            byte rawType =
-                messageBytes[0];
-
-            if (!Enum.IsDefined(
-                    typeof(MessageType),
-                    rawType))
-            {
-                return false;
-            }
-
             try
             {
+                // ---------------------------------------------------------
+                // 전체 패킷 크기 검사
+                // ---------------------------------------------------------
+
+                if (data.Length != PacketSize)
+                    return false;
+
+
+                // ---------------------------------------------------------
+                // Magic 검사
+                // ---------------------------------------------------------
+
+                ushort magic =
+                    BinaryPrimitives.ReadUInt16LittleEndian(
+                        data.AsSpan(0, 2));
+
+                if (magic != PacketMagic)
+                    return false;
+
+
+                // ---------------------------------------------------------
+                // Version 검사
+                // ---------------------------------------------------------
+
+                if (data[2] != PacketVersion)
+                    return false;
+
+
+                // ---------------------------------------------------------
+                // Sequence 읽기
+                // ---------------------------------------------------------
+
+                sequence =
+                    BinaryPrimitives.ReadUInt32LittleEndian(
+                        data.AsSpan(3, 4));
+
+
+                // ---------------------------------------------------------
+                // InputMessage 영역 추출
+                // ---------------------------------------------------------
+
+                byte[] messageBytes =
+                    new byte[InputMessage.Size];
+
+                Buffer.BlockCopy(
+                    data,
+                    PacketHeaderSize,
+                    messageBytes,
+                    0,
+                    InputMessage.Size);
+
+
+                // ---------------------------------------------------------
+                // MessageType 확인
+                // ---------------------------------------------------------
+
+                byte rawType =
+                    messageBytes[0];
+
+                MessageType messageType =
+                    (MessageType)rawType;
+
+                // 현재 UDP는 MouseMove만 허용한다.
+                //
+                // MouseMoveDelta는 로컬 전용이다.
+                if (messageType != MessageType.MouseMove)
+                    return false;
+
+
+                // ---------------------------------------------------------
+                // InputMessage 복원
+                // ---------------------------------------------------------
+
                 message =
                     InputMessage.FromBytes(
                         messageBytes);
+
+                return true;
             }
             catch
             {
+                // 패킷 하나가 이상하더라도
+                // ReceiveLoop 전체가 죽지 않도록 한다.
                 return false;
             }
-
-            // UDP에서는 MouseMove만 허용
-            if (message.Type != MessageType.MouseMove)
-                return false;
-
-            return true;
         }
 
 
