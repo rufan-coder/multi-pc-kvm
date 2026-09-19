@@ -326,14 +326,17 @@ namespace MultiPcKvm.Network.Transport
             if (_udpClient == null)
                 return;
 
+            // 수신 버퍼를 1MB로 늘려서
+            // 짧은 시간에 UDP 패킷이 몰리는 상황을 조금 더 흡수한다.
+            _udpClient.Client.ReceiveBufferSize = 1 << 20;
+
             if (!OperatingSystem.IsWindows())
                 return;
 
             try
             {
-                // Windows에서 상대 UDP 포트가 닫혀 있을 경우
-                // SIO_UDP_CONNRESET으로 인해 수신 루프가
-                // 종료되는 문제를 방지한다.
+                // Windows에서 상대 UDP 포트가 닫혀 있을 때
+                // SIO_UDP_CONNRESET으로 수신 루프가 종료되는 문제 방지
                 _udpClient.Client.IOControl(
                     (IOControlCode)(-1744830452),
                     new byte[] { 0, 0, 0, 0 },
@@ -592,10 +595,14 @@ namespace MultiPcKvm.Network.Transport
         // =========================================================
 
         private async Task ReceiveLoopAsync(
-     CancellationToken cancellationToken)
+            CancellationToken cancellationToken)
         {
             if (_udpClient == null)
                 return;
+
+            int consecutiveSocketErrors = 0;
+
+            const int maxConsecutiveSocketErrors = 5;
 
             try
             {
@@ -605,13 +612,12 @@ namespace MultiPcKvm.Network.Transport
 
                     try
                     {
-                        // -------------------------------------------------
-                        // UDP 데이터 하나 수신
-                        // -------------------------------------------------
-
                         result =
                             await _udpClient.ReceiveAsync(
                                 cancellationToken);
+
+                        // 정상 수신했으므로 오류 카운터 초기화
+                        consecutiveSocketErrors = 0;
                     }
                     catch (OperationCanceledException)
                     {
@@ -625,33 +631,34 @@ namespace MultiPcKvm.Network.Transport
                     }
                     catch (SocketException ex)
                     {
-                        // 소켓 자체의 문제
-                        //
-                        // 정상 종료 과정이 아니라면 기록은 남기되
-                        // 가능하면 ReceiveLoop는 계속 유지한다.
-                        if (!cancellationToken.IsCancellationRequested)
+                        if (cancellationToken.IsCancellationRequested)
+                            break;
+
+                        consecutiveSocketErrors++;
+
+                        // 계속 같은 오류가 발생하면
+                        // 잠깐 쉬어서 바쁜 루프를 방지한다.
+                        if (consecutiveSocketErrors
+                            >= maxConsecutiveSocketErrors)
                         {
-                            Console.WriteLine(
-                                $"UDP 소켓 오류: {ex.Message}");
+                            await Task.Delay(
+                                TimeSpan.FromMilliseconds(100),
+                                cancellationToken);
+
+                            // 100ms 쉬었으면
+                            // 다시 오류 횟수를 세기 시작한다.
+                            consecutiveSocketErrors = 0;
                         }
 
                         continue;
                     }
 
-
                     // =====================================================
-                    // 여기부터는 "패킷 하나" 처리 영역
-                    //
-                    // 이 영역에서 무슨 일이 생겨도
-                    // 다음 패킷을 계속 받을 수 있어야 한다.
+                    // 패킷 하나 처리
                     // =====================================================
 
                     try
                     {
-                        // -------------------------------------------------
-                        // 상대 Endpoint 검사
-                        // -------------------------------------------------
-
                         if (!_hasRemoteEndPoint ||
                             _remoteEndPoint == null)
                         {
@@ -661,11 +668,6 @@ namespace MultiPcKvm.Network.Transport
                             continue;
                         }
 
-
-                        // -------------------------------------------------
-                        // 지정된 상대 PC인지 확인
-                        // -------------------------------------------------
-
                         if (!IsExpectedRemote(
                                 result.RemoteEndPoint))
                         {
@@ -674,11 +676,6 @@ namespace MultiPcKvm.Network.Transport
 
                             continue;
                         }
-
-
-                        // -------------------------------------------------
-                        // 패킷 파싱
-                        // -------------------------------------------------
 
                         if (!TryParsePacket(
                                 result.Buffer,
@@ -691,28 +688,13 @@ namespace MultiPcKvm.Network.Transport
                             continue;
                         }
 
-
-                        // -------------------------------------------------
-                        // Sequence 검사
-                        // -------------------------------------------------
-
                         if (!ValidateSequence(sequence))
                         {
                             continue;
                         }
 
-
-                        // -------------------------------------------------
-                        // 정상 수신
-                        // -------------------------------------------------
-
                         Interlocked.Increment(
                             ref _receivedPackets);
-
-
-                        // -------------------------------------------------
-                        // 메시지 처리
-                        // -------------------------------------------------
 
                         try
                         {
@@ -721,19 +703,14 @@ namespace MultiPcKvm.Network.Transport
                         }
                         catch (Exception ex)
                         {
-                            // 메시지 처리 오류는
-                            // 네트워크 수신 루프를 죽이지 않는다.
                             Console.WriteLine(
                                 $"UDP 메시지 처리 오류: {ex.Message}");
                         }
                     }
                     catch (Exception ex)
                     {
-                        // -------------------------------------------------
-                        // 패킷 하나 처리 중 예상하지 못한 오류가 나더라도
-                        // 해당 패킷만 버리고 다음 패킷을 계속 받는다.
-                        // -------------------------------------------------
-
+                        // 패킷 하나 처리 중 발생한 오류가
+                        // 수신 루프 전체를 죽이지 않도록 한다.
                         Interlocked.Increment(
                             ref _invalidPackets);
 
