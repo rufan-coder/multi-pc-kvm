@@ -49,8 +49,35 @@ namespace MultiPcKvm.App
         //
         // 덤으로 순서도 보장된다. 통에서 하나씩 꺼내 보내므로
         // 넣은 순서 그대로 나간다.
+        // 클릭·키처럼 하나도 잃으면 안 되는 메시지는 여기에 줄을 세운다.
         private readonly BlockingCollection<InputMessage> _outbox =
             new BlockingCollection<InputMessage>();
+
+        // ── 마우스 이동은 줄 세우지 않고 "최신 것 하나" 만 들고 있는다 ──
+        //
+        // 왜 다르게 다루는가:
+        //   마우스가 1000Hz 면 초당 1000개가 쏟아진다.
+        //   네트워크가 그만큼 못 빼내면 줄이 계속 길어지고,
+        //   커서가 "지금 내 손 위치" 가 아니라 몇 초 전 기록을 재생하게 된다.
+        //   손을 멈췄는데도 커서가 계속 움직이는 게 이 증상이다.
+        //
+        //   이동 좌표는 절대 좌표라서 중간 것을 버려도 괜찮다.
+        //   마지막 좌표 하나면 커서가 정확한 자리에 간다.
+        //   반대로 클릭과 키는 하나만 빠져도 망가지므로 전부 보낸다.
+        private InputMessage _latestMove;
+        private bool _hasLatestMove;
+        private readonly object _moveLock = new object();
+
+        // 보낼 게 생겼다고 알리는 신호
+        private readonly ManualResetEventSlim _wake =
+            new ManualResetEventSlim(false);
+
+        // 통계 (합치기가 실제로 동작하는지 보려고)
+        private long _movesSent;
+        private long _movesDropped;
+
+        public long MovesSent => Interlocked.Read(ref _movesSent);
+        public long MovesDropped => Interlocked.Read(ref _movesDropped);
 
         private Task? _sendLoop;
         private Task? _heartbeatLoop;
@@ -117,6 +144,9 @@ namespace MultiPcKvm.App
 
             _cts?.Cancel();
 
+            // 잠들어 있는 전송 루프를 깨워서 취소를 알아채게 한다.
+            _wake.Set();
+
             try
             {
                 _outbox.CompleteAdding();
@@ -150,8 +180,26 @@ namespace MultiPcKvm.App
         {
             try
             {
-                if (!_outbox.IsAddingCompleted)
-                    _outbox.Add(message);
+                if (message.Type == MessageType.MouseMove)
+                {
+                    // 이동은 덮어쓴다. 아직 안 보낸 게 있었다면 그건 버려진다.
+                    lock (_moveLock)
+                    {
+                        if (_hasLatestMove)
+                            Interlocked.Increment(ref _movesDropped);
+
+                        _latestMove = message;
+                        _hasLatestMove = true;
+                    }
+                }
+                else
+                {
+                    // 클릭·키는 줄을 세운다. 하나도 버리면 안 된다.
+                    if (!_outbox.IsAddingCompleted)
+                        _outbox.Add(message);
+                }
+
+                _wake.Set();
             }
             catch (InvalidOperationException)
             {
@@ -159,31 +207,65 @@ namespace MultiPcKvm.App
             }
         }
 
-        // 통에서 하나씩 꺼내 실제로 보낸다.
+        // 실제로 보내는 쪽.
         private async Task SendLoopAsync(CancellationToken token)
         {
             try
             {
-                // GetConsumingEnumerable = 통에 뭔가 들어올 때까지 기다렸다가 꺼낸다.
-                // 비어 있으면 여기서 잠들어 있으므로 CPU를 쓰지 않는다.
-                foreach (InputMessage message in
-                         _outbox.GetConsumingEnumerable(token))
+                while (!token.IsCancellationRequested)
                 {
-                    try
+                    // 보낼 게 생길 때까지 잠들어 있는다. CPU 를 쓰지 않는다.
+                    _wake.Wait(token);
+                    _wake.Reset();
+
+                    // ── 1) 클릭·키 먼저 전부 비운다 ──
+                    //
+                    // 이동보다 먼저 보내는 이유:
+                    //   "버튼 누름" 이 늦어지면 클릭이 씹힌 것처럼 느껴진다.
+                    //   이동은 조금 늦어도 티가 덜 난다.
+                    while (_outbox.TryTake(out InputMessage reliable))
                     {
-                        await _peer.SendAsync(message);
+                        await SendOneAsync(reliable);
                     }
-                    catch (Exception ex)
+
+                    // ── 2) 마우스 이동은 최신 것 하나만 ──
+                    InputMessage move = default;
+                    bool hasMove = false;
+
+                    lock (_moveLock)
                     {
-                        // 전송 하나가 실패해도 루프는 계속 돌아야 한다.
-                        // 연결이 정말 끊겼는지는 하트비트가 판단한다.
-                        Console.WriteLine($"전송 실패: {ex.Message}");
+                        if (_hasLatestMove)
+                        {
+                            move = _latestMove;
+                            _hasLatestMove = false;
+                            hasMove = true;
+                        }
+                    }
+
+                    if (hasMove)
+                    {
+                        await SendOneAsync(move);
+                        Interlocked.Increment(ref _movesSent);
                     }
                 }
             }
             catch (OperationCanceledException)
             {
                 // 정상 종료
+            }
+        }
+
+        private async Task SendOneAsync(InputMessage message)
+        {
+            try
+            {
+                await _peer.SendAsync(message);
+            }
+            catch (Exception ex)
+            {
+                // 전송 하나가 실패해도 루프는 계속 돌아야 한다.
+                // 연결이 정말 끊겼는지는 하트비트가 판단한다.
+                Console.WriteLine($"전송 실패: {ex.Message}");
             }
         }
 

@@ -300,10 +300,16 @@ while (true)
         break;
     }
 
+    // 보낸 이동 / 버린 이동 을 같이 보여준다.
+    //
+    // 버린 수가 많은 건 정상이다. 오히려 좋은 신호다.
+    // 네트워크가 감당할 만큼만 보내고 나머지는 최신 값으로 덮어썼다는 뜻이고,
+    // 그래서 커서가 밀리지 않는다.
     Console.Write(
         $"\r  상태 {session.Monitor.State,-8}  " +
         $"왕복 {session.Monitor.AvgRttMs,6:F1}ms  " +
-        $"커서 {session.Router.Location,-6}    ");
+        $"커서 {session.Router.Location,-6}  " +
+        $"이동 보냄 {session.MovesSent,6} / 합침 {session.MovesDropped,7}    ");
 
     Thread.Sleep(300);
 }
