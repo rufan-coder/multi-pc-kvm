@@ -228,9 +228,10 @@ namespace MultiPcKvm.App
         {
             try
             {
-                // 하트비트는 신뢰 채널(TCP)로 보낸다.
-                // 유실되면 "죽었다" 고 오판하게 되므로 반드시 도착해야 한다.
-                await _peer.Tcp.SendAsync(new InputMessage
+                // 하트비트는 PeerConnection 이 알아서 TCP로 보낸다.
+                // 유실되면 "죽었다" 고 오판하게 되므로 반드시 도착해야 하고,
+                // 그래서 UDP가 아니라 신뢰 채널을 쓴다.
+                await _peer.SendAsync(new InputMessage
                 {
                     Type = MessageType.Pong,
                     Value1 = pingId
@@ -294,7 +295,7 @@ namespace MultiPcKvm.App
 
             try
             {
-                await _peer.Tcp.SendAsync(new InputMessage
+                await _peer.SendAsync(new InputMessage
                 {
                     Type = MessageType.Ping,
                     Value1 = id
