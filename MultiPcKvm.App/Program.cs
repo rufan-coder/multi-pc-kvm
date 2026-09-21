@@ -56,16 +56,32 @@ if (role == "2")
 {
     Console.WriteLine("── 조종당하는 쪽으로 실행합니다 ──");
     Console.WriteLine();
-    Console.WriteLine("상대가 연결해 오기를 기다립니다.");
-    Console.WriteLine($"상대 PC에 이 IP를 입력하세요: {GetLocalIp()}");
+    Console.WriteLine($"조종하는 PC 에 이 IP 를 입력하세요: {GetLocalIp()}");
+    Console.WriteLine();
+
+    // ★ 받는 쪽도 상대 IP 를 알아야 한다.
+    //
+    //   UDP 는 아무나 보낼 수 있어서, "지정한 상대가 보낸 것만 받는다" 는
+    //   규칙이 걸려 있다. 상대를 모르면 마우스 이동이 전부 거부된다.
+    //   (TCP 는 연결 자체가 상대를 특정하므로 이 문제가 없다)
+    //
+    //   나중에 LanDiscovery 로 자동으로 찾게 되면 이 입력은 없어진다.
+    Console.Write("조종하는 PC 의 IP 주소: ");
+    string controllerIp = Console.ReadLine()?.Trim() ?? "";
+
+    if (string.IsNullOrWhiteSpace(controllerIp))
+    {
+        Console.WriteLine("IP 를 입력해야 마우스 이동을 받을 수 있습니다.");
+        return;
+    }
+
     Console.WriteLine();
 
     var sender = new WindowsInputSender();
 
     // 후킹은 켜지 않는다. 받아서 실행만 한다.
-    // 상대 정보는 아직 모르므로 IP 는 비워둔다.
     var peer = new PeerConnection(
-        config, Guid.NewGuid(), "상대", "0.0.0.0");
+        config, Guid.NewGuid(), "조종하는PC", controllerIp);
 
     int received = 0;
 
