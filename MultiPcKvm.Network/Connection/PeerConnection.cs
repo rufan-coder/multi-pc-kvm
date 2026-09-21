@@ -51,7 +51,6 @@ namespace MultiPcKvm.Network.Connection
 
         public UdpTransport Udp { get; }
 
-
         // =========================================================
         // 상태
         // =========================================================
@@ -308,6 +307,10 @@ namespace MultiPcKvm.Network.Connection
                 case MessageType.KeyDown:
 
                 case MessageType.KeyUp:
+
+                case MessageType.Ping:
+
+                case MessageType.Pong:
 
                     await Tcp.SendAsync(
                         message);
