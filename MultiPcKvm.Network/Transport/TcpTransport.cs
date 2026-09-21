@@ -185,6 +185,8 @@ namespace MultiPcKvm.Network.Transport
                 Disconnect();
 
                 client = new TcpClient();
+                client.NoDelay = true;
+
 
                 using CancellationTokenSource timeoutCts =
                     new CancellationTokenSource(
@@ -259,6 +261,8 @@ namespace MultiPcKvm.Network.Transport
                     TcpClient client =
                         await listener.AcceptTcpClientAsync(
                             cancellationToken);
+
+                    client.NoDelay = true;
 
                     NetworkStream stream =
                         client.GetStream();
