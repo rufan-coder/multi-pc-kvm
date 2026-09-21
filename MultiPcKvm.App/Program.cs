@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using MultiPcKvm.App;
 using MultiPcKvm.Common;
 using MultiPcKvm.Network.Configuration;
@@ -5,183 +7,319 @@ using MultiPcKvm.Network.Connection;
 using MultiPcKvm.Windows;
 
 // ─────────────────────────────────────────────────────────────
-//  전체 조립 테스트
+//  두 PC 연결 테스트
 //
-//  두 개의 KvmSession 을 한 PC에 띄운다.
-//    A = 보내는 쪽 (내 PC 역할)
-//    B = 받는 쪽   (상대 PC 역할)
+//  두 PC 모두 이 프로그램을 실행하고, 역할만 다르게 고른다.
 //
-//  실제 TCP/UDP 소켓으로 통신하므로 두 PC와 구조가 같다.
+//    조종하는 쪽   : 내 키보드·마우스로 상대 PC를 조작한다
+//    조종당하는 쪽 : 받아서 실행하기만 한다
 //
-//  확인할 것:
-//   1) 하트비트가 돌면서 연결 상태가 "정상" 이 되는가
-//   2) 커서가 화면 끝에 닿으면 넘어가서 실제로 움직이는가
-//   3) 상대를 죽이면 스스로 알아채고 커서를 되찾아오는가
+//  왜 역할을 나누는가:
+//    양쪽 다 후킹을 켜면, 상대 PC에서 우리가 움직인 커서를
+//    그 PC의 후킹이 "사용자가 움직였다" 고 오해한다.
+//    그 커서가 화면 끝에 닿으면 반대로 이쪽을 조종하려 들어서
+//    서로 뺏고 뺏기는 상태가 된다.
+//
+//    제대로 고치려면 우리가 주입한 입력에 표식을 달아야 하는데,
+//    그건 다음 단계다. 지금은 한 방향으로만 확인한다.
 // ─────────────────────────────────────────────────────────────
+
+Console.OutputEncoding = System.Text.Encoding.UTF8;
 
 int screenW = Screen.Width;
 int screenH = Screen.Height;
 
 Console.WriteLine();
-Console.WriteLine("=== 전체 조립 테스트 ===");
-Console.WriteLine($"화면: {screenW} × {screenH}");
+Console.WriteLine("========================================");
+Console.WriteLine("  MultiPcKvm  두 PC 연결 테스트");
+Console.WriteLine("========================================");
+Console.WriteLine($"  내 IP   : {GetLocalIp()}");
+Console.WriteLine($"  내 화면 : {screenW} x {screenH}");
+Console.WriteLine("========================================");
+Console.WriteLine();
+Console.WriteLine("  [1] 조종하는 쪽   (내 마우스로 상대를 조작)");
+Console.WriteLine("  [2] 조종당하는 쪽 (받아서 실행만)");
+Console.WriteLine();
+Console.Write("번호 선택: ");
+
+string role = Console.ReadLine()?.Trim() ?? "2";
 Console.WriteLine();
 
-// ── 설정 ─────────────────────────────────────────────────────
-// 한 PC에서 두 개를 띄우므로 포트를 다르게 준다.
-// 실제 두 PC에서는 양쪽 다 45000 을 쓰면 된다.
-
-var cfgA = new NetworkConfig(45000, 45000, 45001,
-    TimeSpan.FromSeconds(5), 3, TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(5));
-
-var cfgB = new NetworkConfig(45002, 45002, 45003,
-    TimeSpan.FromSeconds(5), 3, TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(5));
+// 두 PC 모두 45000 / 45001 을 쓴다.
+var config = new NetworkConfig();
 
 
-// ── 부품 만들기 ──────────────────────────────────────────────
+// ═════════════════════════════════════════════════════════════
+//  조종당하는 쪽
+// ═════════════════════════════════════════════════════════════
+if (role == "2")
+{
+    Console.WriteLine("── 조종당하는 쪽으로 실행합니다 ──");
+    Console.WriteLine();
+    Console.WriteLine("상대가 연결해 오기를 기다립니다.");
+    Console.WriteLine($"상대 PC에 이 IP를 입력하세요: {GetLocalIp()}");
+    Console.WriteLine();
 
-// A 쪽: 입력을 만들어내는 역할 (진짜 후킹 대신 가짜를 쓴다.
-//        진짜를 쓰면 테스트하는 동안 키보드·마우스가 막힌다)
-var captureA = new FakeCapture();
-var senderA = new WindowsInputSender();
+    var sender = new WindowsInputSender();
 
-var peerA = new PeerConnection(cfgA, Guid.NewGuid(), "A", "127.0.0.1", 45002, 45002);
+    // 후킹은 켜지 않는다. 받아서 실행만 한다.
+    // 상대 정보는 아직 모르므로 IP 는 비워둔다.
+    var peer = new PeerConnection(
+        config, Guid.NewGuid(), "상대", "0.0.0.0");
 
-// B 쪽: 받아서 실제로 실행하는 역할
-var captureB = new FakeCapture();
-var senderB = new WindowsInputSender();
+    int received = 0;
 
-var peerB = new PeerConnection(cfgB, Guid.NewGuid(), "B", "127.0.0.1", 45000, 45000);
+    peer.MessageReceived += (msg) =>
+    {
+        // Ping 이 오면 Pong 으로 답한다. 그래야 상대가 "살아있다" 고 판단한다.
+        if (msg.Type == MessageType.Ping)
+        {
+            _ = peer.SendAsync(new InputMessage
+            {
+                Type = MessageType.Pong,
+                Value1 = msg.Value1
+            });
+            return;
+        }
+
+        if (msg.Type == MessageType.Pong)
+            return;
+
+        // 진짜 입력이다. 이 PC에서 실행한다.
+        received++;
+        sender.Apply(msg);
+    };
+
+    peer.StartListening();
+
+    Console.WriteLine("대기 중... (ESC 를 누르면 종료)");
+    Console.WriteLine();
+
+    int lastShown = -1;
+
+    while (true)
+    {
+        if (Console.KeyAvailable &&
+            Console.ReadKey(true).Key == ConsoleKey.Escape)
+        {
+            break;
+        }
+
+        if (received != lastShown)
+        {
+            lastShown = received;
+            Console.Write($"\r  받은 입력: {received} 개   TCP 연결: {peer.IsTcpConnected}    ");
+        }
+
+        Thread.Sleep(150);
+    }
+
+    peer.StopListening();
+    Console.WriteLine();
+    Console.WriteLine("종료합니다.");
+    return;
+}
 
 
-// ── 조립 ─────────────────────────────────────────────────────
+// ═════════════════════════════════════════════════════════════
+//  조종하는 쪽
+// ═════════════════════════════════════════════════════════════
 
-using var sessionA = new KvmSession(captureA, senderA, peerA);
-using var sessionB = new KvmSession(captureB, senderB, peerB);
+Console.WriteLine("── 조종하는 쪽으로 실행합니다 ──");
+Console.WriteLine();
+Console.Write("상대 PC 의 IP 주소: ");
+string remoteIp = Console.ReadLine()?.Trim() ?? "";
 
-// A 의 화면 배치: 상대가 오른쪽에 있다
-sessionA.Router.LocalWidth = screenW;
-sessionA.Router.LocalHeight = screenH;
-sessionA.Router.RemoteAt = RemotePosition.Right;
-sessionA.Router.RemoteWidth = screenW;
-sessionA.Router.RemoteHeight = screenH;
+if (string.IsNullOrWhiteSpace(remoteIp))
+{
+    Console.WriteLine("IP 를 입력해야 합니다.");
+    return;
+}
+
+Console.Write($"상대 화면 가로 (그냥 엔터 = {screenW}): ");
+string rw = Console.ReadLine()?.Trim() ?? "";
+int remoteW = int.TryParse(rw, out int pw) ? pw : screenW;
+
+Console.Write($"상대 화면 세로 (그냥 엔터 = {screenH}): ");
+string rh = Console.ReadLine()?.Trim() ?? "";
+int remoteH = int.TryParse(rh, out int ph) ? ph : screenH;
+
+Console.WriteLine();
+Console.WriteLine("어떻게 테스트할까요?");
+Console.WriteLine("  [1] 안전 모드 — 가짜 입력으로 연결만 확인 (권장, 먼저 이걸로)");
+Console.WriteLine("  [2] 실제 모드 — 진짜 내 마우스로 조작");
+Console.Write("번호 선택: ");
+string mode = Console.ReadLine()?.Trim() ?? "1";
+Console.WriteLine();
 
 
 // ── 연결 ─────────────────────────────────────────────────────
 
-peerA.StartListening();
-peerB.StartListening();
+var realSender = new WindowsInputSender();
+
+var peerConn = new PeerConnection(
+    config, Guid.NewGuid(), "상대", remoteIp);
+
+peerConn.StartListening();
 await Task.Delay(300);
 
-Console.WriteLine("A → B 연결 시도...");
-bool ok = await peerA.ConnectAsync();
-Console.WriteLine($"연결: {ok}");
-await Task.Delay(300);
+Console.WriteLine($"{remoteIp} 에 연결 중...");
 
-sessionA.Start();
-sessionB.Start();
+bool connected = await peerConn.ConnectAsync();
 
-
-// ── 1) 하트비트 확인 ─────────────────────────────────────────
-
-Console.WriteLine();
-Console.WriteLine("--- 1) 하트비트 (2초 관찰) ---");
-await Task.Delay(2000);
-
-Console.WriteLine($"   연결 상태   : {sessionA.Monitor.State}");
-Console.WriteLine($"   평소 왕복   : {sessionA.Monitor.AvgRttMs:F1} ms");
-Console.WriteLine($"   판단 기준   : {sessionA.Monitor.TimeoutMs} ms");
-Console.WriteLine(sessionA.Monitor.State == LinkState.Healthy
-    ? "   → 성공. 하트비트가 돌고 있습니다."
-    : "   → 실패. 응답이 안 옵니다.");
-
-
-// ── 2) 커서 넘기기 ───────────────────────────────────────────
-
-Console.WriteLine();
-Console.WriteLine("--- 2) 커서를 상대에게 넘기고 사각형 그리기 ---");
-Console.WriteLine("   3초 뒤 시작합니다. 마우스에서 손 떼세요.");
-await Task.Delay(3000);
-
-// "커서가 화면 오른쪽 끝에 닿았다" 고 알린다.
-captureA.Move(screenW - 1, screenH / 2);
-await Task.Delay(600);
-
-Console.WriteLine($"   커서 위치: {sessionA.Router.Location}");
-Console.WriteLine($"   상대 화면 좌표: ({sessionA.Router.RemoteX}, {sessionA.Router.RemoteY})");
-
-// 사각형
-await Line(+8, 0, 60);
-await Line(0, +6, 60);
-await Line(-8, 0, 60);
-await Line(0, -6, 60);
-await Task.Delay(400);
-
-
-// ── 3) 자동 복구 ─────────────────────────────────────────────
-
-Console.WriteLine();
-Console.WriteLine("--- 3) 상대 PC 가 갑자기 사라짐 ---");
-Console.WriteLine($"   지금 커서 위치: {sessionA.Router.Location} (삼키는 중 = {captureA.SwallowInput})");
-Console.WriteLine("   B 를 강제로 종료합니다...");
-
-peerB.StopListening();
-peerB.Disconnect();
-
-// 알아챌 때까지 지켜본다.
-for (int i = 0; i < 20; i++)
+if (!connected)
 {
-    await Task.Delay(300);
+    Console.WriteLine();
+    Console.WriteLine("연결 실패. 아래를 확인하세요.");
+    Console.WriteLine("  · 상대 PC 에서 이 프로그램을 [2] 로 먼저 실행했는가");
+    Console.WriteLine("  · IP 주소가 맞는가");
+    Console.WriteLine("  · 방화벽에서 차단하지 않았는가 (45000 포트)");
+    Console.WriteLine("  · 두 PC 가 같은 공유기에 있는가");
+    Console.WriteLine();
+    Console.WriteLine("아무 키나 누르면 종료합니다.");
+    Console.ReadKey();
+    return;
+}
 
-    if (sessionA.Router.Location == CursorLocation.Local)
+Console.WriteLine("연결 성공");
+Console.WriteLine();
+
+
+// ── 조립 ─────────────────────────────────────────────────────
+
+// 안전 모드면 가짜 입력, 실제 모드면 진짜 후킹
+IInputCapture capture = (mode == "2")
+    ? new WindowsInputCapture()
+    : new FakeCapture();
+
+using var session = new KvmSession(capture, realSender, peerConn);
+
+session.Router.LocalWidth = screenW;
+session.Router.LocalHeight = screenH;
+session.Router.RemoteAt = RemotePosition.Right;   // 상대가 오른쪽에 있다고 가정
+session.Router.RemoteWidth = remoteW;
+session.Router.RemoteHeight = remoteH;
+
+session.Router.LocationChanged += (prev, next, why) =>
+{
+    Console.WriteLine();
+    Console.WriteLine($"  >> 커서: {prev} → {next}");
+};
+
+session.Start();
+
+// 하트비트가 자리잡을 시간
+await Task.Delay(1500);
+
+Console.WriteLine($"연결 상태 : {session.Monitor.State}");
+Console.WriteLine($"왕복 시간 : {session.Monitor.AvgRttMs:F1} ms");
+Console.WriteLine();
+
+
+// ── 안전 모드 ────────────────────────────────────────────────
+
+if (mode != "2")
+{
+    var fake = (FakeCapture)capture;
+
+    Console.WriteLine("── 안전 모드 ──");
+    Console.WriteLine("3초 뒤 상대 PC 의 커서가 저절로 사각형을 그립니다.");
+    Console.WriteLine("상대 PC 화면을 보세요.");
+    await Task.Delay(3000);
+
+    // 화면 오른쪽 끝에 닿았다고 알린다 → 상대로 넘어간다
+    fake.Move(screenW - 1, screenH / 2);
+    await Task.Delay(500);
+
+    await Draw(+8, 0, 60);
+    await Draw(0, +6, 60);
+    await Draw(-8, 0, 60);
+    await Draw(0, -6, 60);
+
+    await Task.Delay(500);
+    session.Router.ForceComeBack();
+
+    Console.WriteLine();
+    Console.WriteLine("끝났습니다. 상대 PC 커서가 사각형을 그렸으면 성공입니다.");
+    Console.WriteLine($"왕복 시간: {session.Monitor.AvgRttMs:F1} ms");
+    Console.WriteLine();
+    Console.WriteLine("아무 키나 누르면 종료합니다.");
+    Console.ReadKey();
+
+    session.Stop();
+    peerConn.StopListening();
+    return;
+
+    async Task Draw(int dx, int dy, int times)
     {
-        Console.WriteLine($"   → {(i + 1) * 0.3:F1}초 만에 커서를 되찾았습니다.");
+        for (int i = 0; i < times; i++)
+        {
+            fake.MoveDelta(dx, dy);
+            await Task.Delay(8);
+        }
+        Console.WriteLine($"    한 변 완료 ({dx}, {dy})");
+    }
+}
+
+
+// ── 실제 모드 ────────────────────────────────────────────────
+
+Console.WriteLine("── 실제 모드 ──");
+Console.WriteLine();
+Console.WriteLine("  마우스를 화면 오른쪽 끝까지 밀면 상대 PC 로 넘어갑니다.");
+Console.WriteLine("  돌아오려면 상대 화면의 왼쪽 끝까지 미세요.");
+Console.WriteLine();
+Console.WriteLine("  ※ 상대에게 넘어가 있는 동안에는 이 PC 의");
+Console.WriteLine("     키보드·마우스가 동작하지 않습니다. 정상입니다.");
+Console.WriteLine("  ※ 연결이 끊기면 2초 안에 저절로 돌아옵니다.");
+Console.WriteLine();
+Console.WriteLine("  종료: 커서가 이 PC 에 있는 상태에서 ESC");
+Console.WriteLine();
+
+while (true)
+{
+    if (Console.KeyAvailable &&
+        Console.ReadKey(true).Key == ConsoleKey.Escape)
+    {
         break;
     }
+
+    Console.Write(
+        $"\r  상태 {session.Monitor.State,-8}  " +
+        $"왕복 {session.Monitor.AvgRttMs,6:F1}ms  " +
+        $"커서 {session.Router.Location,-6}    ");
+
+    Thread.Sleep(300);
 }
 
 Console.WriteLine();
-Console.WriteLine($"   최종 상태   : {sessionA.Monitor.State}");
-Console.WriteLine($"   커서 위치   : {sessionA.Router.Location}");
-Console.WriteLine($"   삼키는 중   : {captureA.SwallowInput}");
-
-bool recovered =
-    sessionA.Router.Location == CursorLocation.Local &&
-    !captureA.SwallowInput;
-
-Console.WriteLine(recovered
-    ? "   → 성공. 아무것도 안 했는데 스스로 복구했습니다."
-    : "   → 실패. 아직 삼키고 있습니다.");
+session.Stop();
+peerConn.StopListening();
+Console.WriteLine("종료합니다.");
 
 
-Console.WriteLine();
-Console.WriteLine("아무 키나 누르면 종료합니다.");
-Console.ReadKey();
+// ─────────────────────────────────────────────────────────────
+//  도우미
+// ─────────────────────────────────────────────────────────────
 
-sessionA.Stop();
-sessionB.Stop();
-peerA.StopListening();
-
-
-// ── 도우미 ───────────────────────────────────────────────────
-
-async Task Line(int dx, int dy, int times)
+// 이 PC 의 랜 IP 를 찾는다.
+static string GetLocalIp()
 {
-    for (int i = 0; i < times; i++)
+    try
     {
-        captureA.MoveDelta(dx, dy);
-        await Task.Delay(8);
+        // 실제로 연결하지는 않는다.
+        // "이 주소로 나가려면 어느 랜카드를 쓸까" 를 OS 에 물어보는 수법이다.
+        using var s = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, 0);
+        s.Connect("8.8.8.8", 65530);
+        return (s.LocalEndPoint as IPEndPoint)?.Address.ToString() ?? "?";
     }
-    Console.WriteLine($"     한 변 완료 ({dx}, {dy}) × {times}");
+    catch
+    {
+        return "(알 수 없음 - ipconfig 로 확인하세요)";
+    }
 }
 
-
-// ─────────────────────────────────────────────────────────────
-//  보조 클래스
-// ─────────────────────────────────────────────────────────────
-
-// 진짜 후킹 대신 쓰는 가짜.
-// 진짜를 쓰면 테스트 도중 키보드·마우스가 막혀서 관찰이 어렵다.
+// 안전 모드용 가짜 입력
 class FakeCapture : IInputCapture
 {
     public event Action<InputMessage>? InputCaptured;
