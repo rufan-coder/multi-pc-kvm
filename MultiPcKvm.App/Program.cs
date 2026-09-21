@@ -77,7 +77,14 @@ if (role == "2")
 
     Console.WriteLine();
 
-    var sender = new WindowsInputSender();
+    // ★ SafeInputSender 로 감싼다.
+    //
+    //   키는 누름과 뗌이 짝인데, 상대가 키를 누른 채로 연결이 끊기면
+    //   뗌이 영영 안 온다. 그러면 이 PC 는 그 키가 눌린 상태로 남는다.
+    //   Ctrl 이나 Alt 가 걸리면 이 PC 로 아무것도 못 하게 된다.
+    //
+    //   감싸두면 눌린 목록을 기억했다가 연결이 끊길 때 전부 떼준다.
+    var sender = new SafeInputSender(new WindowsInputSender());
 
     // 후킹은 켜지 않는다. 받아서 실행만 한다.
     var peer = new PeerConnection(
@@ -111,7 +118,7 @@ if (role == "2")
     Console.WriteLine("대기 중... (ESC 를 누르면 종료)");
     Console.WriteLine();
 
-    int lastShown = -1;
+    bool wasConnected = false;
 
     while (true)
     {
@@ -121,15 +128,30 @@ if (role == "2")
             break;
         }
 
-        if (received != lastShown)
+        bool nowConnected = peer.IsTcpConnected;
+
+        // ★ 연결되어 있다가 끊긴 순간
+        //
+        //   상대가 전원이 나갔거나 랜선이 빠졌으면
+        //   "떼주세요" 를 보내줄 사람이 없다. 스스로 정리해야 한다.
+        if (wasConnected && !nowConnected)
         {
-            lastShown = received;
-            Console.Write($"\r  받은 입력: {received} 개   TCP 연결: {peer.IsTcpConnected}    ");
+            sender.ReleaseAll();
+            Console.WriteLine("  연결이 끊겼습니다. 다시 기다립니다.");
         }
+
+        wasConnected = nowConnected;
+
+        Console.Write(
+            $"\r  받은 입력 {received,6} 개   " +
+            $"연결 {(nowConnected ? "O" : "X")}   " +
+            $"눌린 채 남은 것 {sender.PressedCount}    ");
 
         Thread.Sleep(150);
     }
 
+    // 끝낼 때도 정리한다.
+    sender.ReleaseAll();
     peer.StopListening();
     Console.WriteLine();
     Console.WriteLine("종료합니다.");

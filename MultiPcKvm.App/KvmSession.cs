@@ -26,8 +26,25 @@ namespace MultiPcKvm.App
     public class KvmSession : IDisposable
     {
         private readonly IInputCapture _capture;
-        private readonly IInputSender _sender;
         private readonly PeerConnection _peer;
+
+        // 받은 입력을 실행하는 쪽.
+        // SafeInputSender 로 감싸서 "지금 눌려 있는 것" 을 같이 기억하게 한다.
+        // 연결이 끊기면 이 목록을 보고 전부 떼준다.
+        private readonly SafeInputSender _sender;
+
+        // 상대 PC 에 눌러놓은 것들.
+        //
+        // 위의 _sender 와 방향이 반대다.
+        //   _sender      : 내가 "받아서 실행한" 것  → 내 PC 에 눌려 있음
+        //   여기 목록     : 내가 "보낸" 것          → 상대 PC 에 눌려 있음
+        //
+        // 커서를 내 PC 로 되찾아올 때 이 목록을 비워줘야 한다.
+        // 안 그러면: Shift 누른 채 커서를 가져오면, 그 뒤의 Shift 뗌은
+        // 내 PC 로 가고 상대 PC 는 Shift 가 눌린 채로 남는다.
+        private readonly HashSet<int> _remoteKeys = new HashSet<int>();
+        private readonly HashSet<int> _remoteButtons = new HashSet<int>();
+        private readonly object _remoteLock = new object();
 
         // 바깥에서 설정을 바꿀 수 있도록 공개한다.
         // (화면 배치, 연결 상태 확인 등)
@@ -104,10 +121,11 @@ namespace MultiPcKvm.App
             PeerConnection peer)
         {
             _capture = capture;
-            _sender = sender;
             _peer = peer;
 
-            Router = new InputRouter(capture, sender);
+            _sender = new SafeInputSender(sender);
+
+            Router = new InputRouter(capture, _sender);
             Monitor = new ConnectionMonitor();
         }
 
@@ -127,6 +145,9 @@ namespace MultiPcKvm.App
             // ── 연결 상태가 바뀌면 알림 ──
             Monitor.StateChanged += OnLinkStateChanged;
 
+            // ── 커서가 내 PC 로 돌아오면 상대에 눌러놓은 걸 풀어준다 ──
+            Router.LocationChanged += OnCursorLocationChanged;
+
             _capture.Start();
 
             _sendLoop = Task.Run(() => SendLoopAsync(_cts.Token));
@@ -140,7 +161,14 @@ namespace MultiPcKvm.App
         {
             // 순서가 중요하다.
             // 삼키기부터 풀어야 입력이 막힌 채로 남지 않는다.
+            // (ForceComeBack 안에서 상대에 눌러놓은 것도 같이 풀린다)
             Router.ForceComeBack();
+
+            // 내 PC 에 눌린 채 남은 것도 정리한다.
+            _sender.ReleaseAll();
+
+            // 방금 넣은 "떼주세요" 메시지가 실제로 나갈 시간을 잠깐 준다.
+            Thread.Sleep(150);
 
             _cts?.Cancel();
 
@@ -156,6 +184,7 @@ namespace MultiPcKvm.App
             }
 
             Router.SendToRemote -= OnSendToRemote;
+            Router.LocationChanged -= OnCursorLocationChanged;
             _peer.MessageReceived -= OnPeerMessage;
             Monitor.StateChanged -= OnLinkStateChanged;
 
@@ -194,6 +223,9 @@ namespace MultiPcKvm.App
                 }
                 else
                 {
+                    // 상대 PC 에 뭘 눌러놨는지 기억해둔다.
+                    TrackRemotePressed(message);
+
                     // 클릭·키는 줄을 세운다. 하나도 버리면 안 된다.
                     if (!_outbox.IsAddingCompleted)
                         _outbox.Add(message);
@@ -254,6 +286,101 @@ namespace MultiPcKvm.App
                 // 정상 종료
             }
         }
+
+        // ── 상대 PC 에 눌러놓은 것 관리 ─────────────────────────
+
+        private void TrackRemotePressed(InputMessage message)
+        {
+            lock (_remoteLock)
+            {
+                switch (message.Type)
+                {
+                    case MessageType.KeyDown:
+                        _remoteKeys.Add(message.Value1);
+                        break;
+
+                    case MessageType.KeyUp:
+                        _remoteKeys.Remove(message.Value1);
+                        break;
+
+                    case MessageType.MouseButton:
+                        if (message.Value2 == 1)
+                            _remoteButtons.Add(message.Value1);
+                        else
+                            _remoteButtons.Remove(message.Value1);
+                        break;
+                }
+            }
+        }
+
+        // 커서가 내 PC 로 돌아왔다.
+        // 상대에 눌러놓은 게 남아 있으면 "떼주세요" 를 보낸다.
+        private void OnCursorLocationChanged(
+            CursorLocation prev,
+            CursorLocation next,
+            string reason)
+        {
+            if (next != CursorLocation.Local)
+                return;
+
+            List<int> keys;
+            List<int> buttons;
+
+            lock (_remoteLock)
+            {
+                if (_remoteKeys.Count == 0 && _remoteButtons.Count == 0)
+                    return;
+
+                keys = new List<int>(_remoteKeys);
+                buttons = new List<int>(_remoteButtons);
+
+                _remoteKeys.Clear();
+                _remoteButtons.Clear();
+            }
+
+            // 통에 직접 넣는다.
+            // OnSendToRemote 를 부르면 TrackRemotePressed 가 다시 불려서
+            // 방금 비운 목록에 또 쌓이므로 그렇게 하면 안 된다.
+            foreach (int key in keys)
+            {
+                Enqueue(new InputMessage
+                {
+                    Type = MessageType.KeyUp,
+                    Value1 = key
+                });
+            }
+
+            foreach (int button in buttons)
+            {
+                Enqueue(new InputMessage
+                {
+                    Type = MessageType.MouseButton,
+                    Value1 = button,
+                    Value2 = 0
+                });
+            }
+
+            Console.WriteLine();
+            Console.WriteLine(
+                $"  [안전] 상대 PC 에 눌려 있던 키 {keys.Count}개, " +
+                $"버튼 {buttons.Count}개를 떼줬습니다.");
+        }
+
+        private void Enqueue(InputMessage message)
+        {
+            try
+            {
+                if (!_outbox.IsAddingCompleted)
+                {
+                    _outbox.Add(message);
+                    _wake.Set();
+                }
+            }
+            catch (InvalidOperationException)
+            {
+            }
+        }
+
 
         private async Task SendOneAsync(InputMessage message)
         {
@@ -429,6 +556,13 @@ namespace MultiPcKvm.App
                 // 이걸 안 해도 2초 뒤 감시 스레드가 삼키기를 풀지만,
                 // 여기서 미리 알았으니 기다릴 이유가 없다.
                 Router.ForceComeBack();
+
+                // 내 PC 에 눌린 채 남은 것도 떼준다.
+                //
+                // 이게 핵심이다. 상대가 전원이 나가서 사라졌다면
+                // "떼주세요" 메시지를 보내줄 사람이 아무도 없다.
+                // 받은 쪽이 스스로 복구해야 한다.
+                _sender.ReleaseAll();
             }
         }
 
