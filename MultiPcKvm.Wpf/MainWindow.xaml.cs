@@ -80,6 +80,20 @@ namespace MultiPcKvm.Wpf
         // 오류 메시지가 0.3초마다 덮어써져 사라지는 걸 막는다.
         private DateTime _hintHoldUntil = DateTime.MinValue;
 
+        // 상대가 나에게 걸어와서 코드까지 통과한 상태인지.
+        //
+        // 이게 켜져 있는 동안 내가 반대로 연결을 걸면 그 줄이 끊긴다.
+        // 이유는 ConnectTo 안에 적어뒀다.
+        private bool _incomingPaired;
+
+        // 마지막으로 통과한 코드. 끊겼을 때 다시 붙는 데 쓴다.
+        // -1 은 아직 없다는 뜻.
+        private int _lastCode = -1;
+
+        // 재연결이 진행 중인지. 0.3초마다 겹쳐서 도는 걸 막는다.
+        private bool _reconnecting;
+        private int _reconnectCount;
+
         public MainWindow()
         {
             InitializeComponent();
@@ -211,6 +225,24 @@ namespace MultiPcKvm.Wpf
         // 주의: 네트워크 스레드에서 불린다. 화면을 직접 건드리면 안 된다.
         private void OnPeerMessage(InputMessage message)
         {
+            // ── 짝 맺기는 조종 중이어도 여기서 처리한다 ──
+            //
+            // KvmSession 은 코드를 모른다. 코드는 창이 들고 있다.
+            // 그리고 아래 "조종 중이면 나가기" 보다 먼저 와야 하는 이유가 둘 있다.
+            //   · 재연결: 조종 중에 줄이 끊겨 다시 붙을 때 답을 받아야 한다.
+            //   · 서로 조종: 내가 조종 중인 상대가 나에게도 코드를 물어본다.
+            if (message.Type == MessageType.PairResult)
+            {
+                _pairWaiter?.TrySetResult(message.Value1 == 1);
+                return;
+            }
+
+            if (message.Type == MessageType.PairRequest)
+            {
+                HandlePairRequest(message.Value1);
+                return;
+            }
+
             // 내가 조종하는 중이면 KvmSession 이 알아서 다 처리한다.
             // 여기서 또 처리하면 입력이 두 번 실행된다.
             if (_session != null)
@@ -235,17 +267,6 @@ namespace MultiPcKvm.Wpf
                     _ = SendMyScreenInfoAsync();
                     return;
 
-                case MessageType.PairRequest:
-                    // 상대가 "코드는 이거다" 라고 보내왔다.
-                    HandlePairRequest(message.Value1);
-                    return;
-
-                case MessageType.PairResult:
-                    // 내가 보낸 코드에 대한 답이 왔다.
-                    // 기다리고 있던 쪽을 깨운다.
-                    _pairWaiter?.TrySetResult(message.Value1 == 1);
-                    return;
-
                 default:
                     _lastInputAt = DateTime.Now;
                     _receiver?.Apply(message);
@@ -259,6 +280,11 @@ namespace MultiPcKvm.Wpf
             bool ok = code == _myCode;
 
             _ = SendPairResultAsync(ok);
+
+            // 코드가 맞았으면 "상대가 나에게 붙어 있다" 고 기억해둔다.
+            // 이걸 알아야 내가 반대로 걸어서 줄을 끊는 일을 막을 수 있다.
+            if (ok)
+                _incomingPaired = true;
 
             // 화면 갱신은 화면 담당 스레드에서 해야 한다.
             Dispatcher.Invoke(() =>
@@ -357,14 +383,24 @@ namespace MultiPcKvm.Wpf
                 ? "검색 중..."
                 : $"{_devices.Count}대 발견";
 
-            // 2) 상대가 나를 조종 중인지 확인한다.
+            // 2) 줄이 끊겼으면 "누가 걸었는지" 기억도 지운다.
+            //    안 지우면 상대가 프로그램을 껐는데도 계속 조종당하는 줄 안다.
+            if (_peer == null || !_peer.IsTcpConnected)
+                _incomingPaired = false;
+
+            // 3) 상대가 나를 조종 중인지 확인한다.
             //
-            //    최근 2초 안에 진짜 입력을 받았다면 조종당하는 중이다.
-            //    그 상태에서 내가 반대로 연결을 걸면 서로 조종하게 되어
-            //    양쪽 다 입력이 먹통이 된다. 그래서 버튼을 막는다.
+            //    두 가지로 판단한다.
+            //      · 코드까지 통과해서 상대가 붙어 있다  (_incomingPaired)
+            //      · 최근 2초 안에 진짜 입력을 받았다
+            //
+            //    _incomingPaired 를 같이 보는 이유:
+            //      입력만으로 판단하면, 붙기는 했는데 아직 마우스를 안 넘긴
+            //      2~3초 동안은 버튼이 열려 있다. 그 사이에 누르면 줄이 끊긴다.
             bool beingControlled =
                 _session == null &&
-                (DateTime.Now - _lastInputAt).TotalSeconds < 2;
+                (_incomingPaired ||
+                 (DateTime.Now - _lastInputAt).TotalSeconds < 2);
 
             // 서로 조종을 허용했으면 버튼을 막지 않는다.
             bool blockAction =
@@ -396,7 +432,7 @@ namespace MultiPcKvm.Wpf
                             : "연결할 기기의 [연결] 을 누르세요.";
             }
 
-            // 3) 내가 조종 중이면 상태를 보여준다.
+            // 4) 내가 조종 중이면 상태를 보여준다.
             if (_session != null && _connectedItem != null)
             {
                 var m = _session.Monitor;
@@ -442,7 +478,31 @@ namespace MultiPcKvm.Wpf
                 }
             }
 
-            // 4) 재검색 요청 (LanDiscovery 가 주기적으로 뿌리게 한다)
+            // 5) 조종 중인데 줄이 끊겼으면 알아서 다시 붙는다.
+            //
+            //    끊기는 이유는 여러 가지다. 공유기가 잠깐 말썽이거나,
+            //    상대가 프로그램을 다시 켰거나, 노트북이 잠들었다가 깼거나.
+            //    그때마다 사용자가 [연결 끊기] → [연결] → 코드 입력을
+            //    다시 하게 만들 이유가 없다.
+            if (_session != null &&
+                _peer != null &&
+                !_peer.IsTcpConnected &&
+                !_reconnecting)
+            {
+                _reconnectCount++;
+
+                if (_reconnectCount >= 7)       // 0.3초 × 7 ≈ 2초마다 한 번
+                {
+                    _reconnectCount = 0;
+                    _ = ReconnectAsync();
+                }
+            }
+            else
+            {
+                _reconnectCount = 0;
+            }
+
+            // 6) 재검색 요청 (LanDiscovery 가 주기적으로 뿌리게 한다)
             _rediscoverCount++;
 
             if (_rediscoverCount >= 10)     // 0.3초 × 10 = 3초
@@ -451,7 +511,7 @@ namespace MultiPcKvm.Wpf
                 _ = _discovery?.DiscoverAsync();
             }
 
-            // 5) 대기 상태일 때도 내 화면 크기를 주기적으로 알려준다.
+            // 7) 대기 상태일 때도 내 화면 크기를 주기적으로 알려준다.
             //
             //    상대가 보내온 것에 답만 하면, 그 첫 메시지가 유실됐을 때
             //    영영 서로의 크기를 모르게 된다.
@@ -481,6 +541,13 @@ namespace MultiPcKvm.Wpf
             if (item.IsConnected)
             {
                 Disconnect();
+                return;
+            }
+
+            // 재연결이 돌고 있는 중에 누르면 서로 꼬인다. 잠깐 막는다.
+            if (_reconnecting)
+            {
+                ShowHint("다시 잇는 중입니다. 잠시만 기다려 주세요.", 3);
                 return;
             }
 
@@ -517,16 +584,38 @@ namespace MultiPcKvm.Wpf
                 if (_peer == null)
                     return;
 
-                bool ok = await _peer.ConnectAsync();
-
-                if (!ok)
+                // ★ 이미 TCP 가 이어져 있으면 다시 걸지 않는다. ★
+                //
+                // 여기가 "연결 끊기 버튼인데 상태는 끊김" 의 원인이었다.
+                //
+                // TcpTransport.ConnectAsync() 는 맨 앞에서 Disconnect() 를 부른다.
+                // 그래서 상대가 이미 나에게 붙어 있는데 내가 또 걸면:
+                //
+                //   1. 내 쪽: 상대가 만들어둔 줄을 내가 먼저 끊는다.
+                //   2. 새 줄을 상대에게 건다.
+                //   3. 상대 쪽 Accept: "이미 연결이 있다" 며 새 줄을 거부한다.
+                //      (1:1 이라 두 번째 연결을 안 받는 구조다)
+                //   4. 그런데 그 "이미 있는 연결" 은 1번에서 죽은 줄이다.
+                //
+                //   결과: 양쪽 다 연결이 없어진다. 다시 붙는 코드도 없어서
+                //         Ping 도 키도 전부 "TCP 연결이 되어 있지 않습니다" 로 실패한다.
+                //
+                // TCP 한 줄에는 방향이 없다. 누가 걸었든 양쪽 다 보낼 수 있다.
+                // 그러니 있는 줄을 그대로 쓰면 된다.
+                // 덤으로 이러면 서로 조종도 줄 하나로 그냥 된다.
+                if (!_peer.IsTcpConnected)
                 {
-                    item.StatusText = item.IpAddress + " · 연결 실패";
+                    bool ok = await _peer.ConnectAsync();
 
-                    ShowHint(
-                        "연결에 실패했습니다. 방화벽에서 45000 포트를 " +
-                        "차단하고 있지 않은지 확인하세요.", 8);
-                    return;
+                    if (!ok)
+                    {
+                        item.StatusText = item.IpAddress + " · 연결 실패";
+
+                        ShowHint(
+                            "연결에 실패했습니다. 방화벽에서 45000 포트를 " +
+                            "차단하고 있지 않은지 확인하세요.", 8);
+                        return;
+                    }
                 }
 
                 // ── 2) 코드를 보내고 승인을 기다린다 ──
@@ -537,7 +626,11 @@ namespace MultiPcKvm.Wpf
                 if (!approved)
                 {
                     // 연결만 끊는다. 듣기는 유지해서 상대가 걸어올 수 있게 둔다.
-                    _peer.Disconnect();
+                    //
+                    // 단, 상대가 나에게 걸어온 줄이면 끊으면 안 된다.
+                    // 그건 상대가 쓰고 있는 줄이다.
+                    if (!_incomingPaired)
+                        _peer.Disconnect();
 
                     item.StatusText = item.IpAddress + " · 코드가 맞지 않음";
                     ShowHint(
@@ -547,6 +640,11 @@ namespace MultiPcKvm.Wpf
                 }
 
                 // ── 3) 승인됐다. 조종을 시작한다 ──
+                //
+                // 통과한 코드를 기억해둔다. 중간에 줄이 끊기면
+                // 사용자에게 다시 묻지 않고 이 코드로 조용히 다시 붙는다.
+                _lastCode = code;
+
                 _session = new KvmSession(
                     new WindowsInputCapture(),
                     new WindowsInputSender(),
@@ -578,6 +676,70 @@ namespace MultiPcKvm.Wpf
                 item.StatusText = item.IpAddress + " · 오류";
                 ShowHint("오류: " + ex.Message, 8);
                 Disconnect();
+            }
+        }
+
+        // ── 끊긴 줄 다시 잇기 ────────────────────────────────
+        //
+        // 조종은 그대로 두고 줄만 다시 잇는다.
+        // 조종 자체를 끊어버리면 사용자가 처음부터 다시 해야 한다.
+        private async Task ReconnectAsync()
+        {
+            if (_peer == null || _session == null || _lastCode < 0)
+                return;
+
+            _reconnecting = true;
+
+            try
+            {
+                ShowHint("연결이 끊겼습니다. 다시 잇는 중...", 3);
+
+                // 조금씩 다르게 기다렸다 건다.
+                //
+                // 양쪽이 동시에 걸면 줄이 또 죽는다.
+                // (아래 ConnectTo 의 긴 주석 참고 — 실험에서 20번 중 20번 죽었다)
+                // 기다리는 시간을 매번 다르게 하면 한쪽이 먼저 붙고,
+                // 나머지 한쪽은 아래 IsTcpConnected 검사에서 그냥 그 줄을 쓴다.
+                await Task.Delay(Random.Shared.Next(0, 700));
+
+                if (_peer == null || _session == null)
+                    return;
+
+                // 그사이 상대가 나에게 걸어왔으면 그 줄을 쓴다.
+                if (!_peer.IsTcpConnected)
+                {
+                    if (!await _peer.ConnectAsync())
+                        return;     // 2초 뒤 Tick 이 다시 부른다
+                }
+
+                // 줄만 이어서는 안 된다. 상대는 코드로 확인한 뒤에야
+                // 나를 "조종 중인 상대" 로 인정한다.
+                if (!await RequestPairAsync(_lastCode))
+                {
+                    // 상대가 프로그램을 다시 켰으면 코드가 새로 뽑힌다.
+                    // 그러면 자동으로는 못 붙는다. 사용자에게 넘긴다.
+                    Disconnect();
+
+                    ShowHint(
+                        "상대 PC 의 연결 코드가 바뀌었습니다. " +
+                        "[연결] 을 다시 눌러 새 코드를 입력하세요.", 10);
+                    return;
+                }
+
+                // 연결 상태 판정을 처음부터 다시 시작한다.
+                // 안 하면 끊겨 있던 동안 쌓인 실패 기록 때문에
+                // 한동안 "끊김" 으로 남아서 커서가 안 넘어간다.
+                _session?.Monitor.OnConnected();
+
+                ShowHint("다시 연결됐습니다.", 3);
+            }
+            catch (Exception ex)
+            {
+                ShowHint("다시 잇기 실패: " + ex.Message, 5);
+            }
+            finally
+            {
+                _reconnecting = false;
             }
         }
 

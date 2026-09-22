@@ -447,6 +447,14 @@ namespace MultiPcKvm.App
                     }
                     return;
 
+                case MessageType.PairRequest:
+                case MessageType.PairResult:
+                    // 짝 맺기(코드 확인)는 창 쪽에서 처리한다.
+                    //
+                    // 여기서 안 걸러주면 아래 default 로 떨어져서
+                    // 코드 숫자가 키 번호로 둔갑해 실제로 눌려버린다.
+                    return;
+
                 default:
                     // 진짜 입력이다. 이 PC에서 실행한다.
                     //
@@ -509,6 +517,21 @@ namespace MultiPcKvm.App
                     {
                         // 소켓이 이미 끊긴 걸 확인했다. 추측할 필요가 없다.
                         Monitor.OnHardFailure("TCP 연결 없음");
+                    }
+
+                    // ★ 끊긴 동안에는 커서를 계속 내 PC 로 붙잡아둔다.
+                    //
+                    // OnLinkStateChanged 는 "상태가 바뀌는 순간" 딱 한 번만 불린다.
+                    // 그래서 끊긴 걸 알고 커서를 되찾아온 뒤에도,
+                    // 사용자가 마우스를 다시 오른쪽 끝까지 밀면
+                    // 경계 판정은 그대로 살아 있어서 또 상대 쪽으로 넘어가버린다.
+                    //
+                    // 그러면 내 화면에서도 커서가 사라지고 상대 화면도 안 움직이는,
+                    // 제일 답답한 상태가 된다. 매 주기 되돌려서 그걸 막는다.
+                    if (Monitor.State == LinkState.Lost &&
+                        Router.Location == CursorLocation.Remote)
+                    {
+                        Router.ForceComeBack();
                     }
 
                     // ★ 선 4 — 자동 복구의 핵심
