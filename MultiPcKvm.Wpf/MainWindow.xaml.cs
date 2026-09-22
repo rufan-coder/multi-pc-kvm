@@ -182,6 +182,21 @@ namespace MultiPcKvm.Wpf
 
                 _peer.MessageReceived += OnPeerMessage;
                 _peer.StartListening();
+
+                // UDP 소켓이 열렸는지 확인한다.
+                //
+                // 마우스 이동만 UDP 로 가고 나머지는 TCP 로 간다.
+                // 그래서 UDP 만 실패하면 "연결은 되는데 마우스만 안 움직이는"
+                // 헷갈리는 증상이 난다. 키보드와 클릭은 멀쩡하게 먹는다.
+                //
+                // 가장 흔한 원인은 다른 프로그램이 45000 포트를 잡고 있는 것이다.
+                // (예: 예전에 띄워둔 콘솔 테스트 프로그램이 아직 살아있음)
+                if (!_peer.IsUdpReady)
+                {
+                    ShowHint(
+                        "UDP 준비에 실패했습니다. 45000 포트를 다른 프로그램이 " +
+                        "쓰고 있을 수 있습니다. 이 상태로는 마우스 이동이 전달되지 않습니다.", 15);
+                }
             }
             catch (Exception ex)
             {
@@ -408,8 +423,23 @@ namespace MultiPcKvm.Wpf
                 string screen =
                     $"{_session.Router.RemoteWidth}×{_session.Router.RemoteHeight}";
 
+                // 전송 실패가 있으면 그걸 먼저 보여준다.
+                //
+                // 삼키기는 켜졌는데 상대가 안 움직이는 증상의 원인이
+                // 대부분 여기에 있다. 안 보이면 원인을 못 찾는다.
+                string fail = _session.SendFailures > 0
+                    ? $" · 전송실패 {_session.SendFailures}"
+                    : "";
+
                 _connectedItem.StatusText =
-                    $"{screen} · {state} · {latency}{where}";
+                    $"{screen} · {state} · {latency}{where}{fail}";
+
+                if (_session.SendFailures > 0 &&
+                    !string.IsNullOrEmpty(_session.LastSendError) &&
+                    DateTime.Now >= _hintHoldUntil)
+                {
+                    HintText.Text = "전송 오류: " + _session.LastSendError;
+                }
             }
 
             // 4) 재검색 요청 (LanDiscovery 가 주기적으로 뿌리게 한다)

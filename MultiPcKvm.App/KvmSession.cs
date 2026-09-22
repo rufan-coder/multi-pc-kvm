@@ -96,6 +96,16 @@ namespace MultiPcKvm.App
         public long MovesSent => Interlocked.Read(ref _movesSent);
         public long MovesDropped => Interlocked.Read(ref _movesDropped);
 
+        // 전송이 실패한 횟수와 마지막 오류.
+        //
+        // 예전에는 Console.WriteLine 으로 찍었는데,
+        // 창이 있는 프로그램에는 콘솔이 없어서 아무 데도 안 보였다.
+        // 그래서 화면에 띄울 수 있도록 값으로 들고 있는다.
+        private long _sendFailures;
+        public long SendFailures => Interlocked.Read(ref _sendFailures);
+
+        public string LastSendError { get; private set; } = "";
+
         private Task? _sendLoop;
         private Task? _heartbeatLoop;
         private CancellationTokenSource? _cts;
@@ -392,7 +402,8 @@ namespace MultiPcKvm.App
             {
                 // 전송 하나가 실패해도 루프는 계속 돌아야 한다.
                 // 연결이 정말 끊겼는지는 하트비트가 판단한다.
-                Console.WriteLine($"전송 실패: {ex.Message}");
+                Interlocked.Increment(ref _sendFailures);
+                LastSendError = ex.Message;
             }
         }
 
