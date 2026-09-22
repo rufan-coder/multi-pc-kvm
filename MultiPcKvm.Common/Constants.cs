@@ -16,5 +16,7 @@ namespace MultiPcKvm.Common
 
         // 같은 네트워크에 있는 PC를 찾을 때 쓰는 포트 (나중에 사용)
         public const int DiscoveryPort = 45001;
+        // 영상용 포트 (나중에 사용)
+        public const int VideoPort = 45002;
     }
 }
