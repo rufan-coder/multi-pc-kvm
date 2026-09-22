@@ -62,6 +62,24 @@ namespace MultiPcKvm.Wpf
         private int _myWidth;
         private int _myHeight;
 
+        // 이 PC 를 조종하려면 입력해야 하는 4자리 코드.
+        //
+        // 프로그램을 켤 때마다 새로 뽑는다.
+        // 같은 공유기에 붙은 사람이면 누구나 검색에 잡히기 때문에,
+        // 이게 없으면 남의 PC 를 마음대로 조종할 수 있게 된다.
+        private readonly int _myCode = Random.Shared.Next(1000, 10000);
+
+        // 코드를 보내고 답을 기다릴 때 쓴다.
+        //
+        // TaskCompletionSource = "나중에 채워질 결과 상자".
+        //   답이 올 때까지 기다리다가, 네트워크 스레드에서 답이 도착하면
+        //   그때 결과를 넣어준다. 기다리던 쪽이 깨어난다.
+        private TaskCompletionSource<bool>? _pairWaiter;
+
+        // 안내 문구를 잠깐 붙잡아두는 시각.
+        // 오류 메시지가 0.3초마다 덮어써져 사라지는 걸 막는다.
+        private DateTime _hintHoldUntil = DateTime.MinValue;
+
         public MainWindow()
         {
             InitializeComponent();
@@ -71,6 +89,7 @@ namespace MultiPcKvm.Wpf
 
             MyNameText.Text = Environment.MachineName;
             MyInfoText.Text = $"{_myWidth} × {_myHeight}";
+            MyCodeText.Text = _myCode.ToString();
 
             DeviceList.ItemsSource = _devices;
 
@@ -108,7 +127,7 @@ namespace MultiPcKvm.Wpf
             }
             catch (Exception ex)
             {
-                HintText.Text = "기기 검색을 시작하지 못했습니다: " + ex.Message;
+                ShowHint("기기 검색을 시작하지 못했습니다: " + ex.Message, 10);
             }
         }
 
@@ -166,7 +185,7 @@ namespace MultiPcKvm.Wpf
             }
             catch (Exception ex)
             {
-                HintText.Text = "대기 상태로 전환하지 못했습니다: " + ex.Message;
+                ShowHint("대기 상태로 전환하지 못했습니다: " + ex.Message, 10);
                 _peer = null;
                 _peerItem = null;
             }
@@ -192,10 +211,89 @@ namespace MultiPcKvm.Wpf
                 case MessageType.Pong:
                     return;
 
+                case MessageType.ScreenInfo:
+                    // 상대가 자기 화면 크기를 알려줬다.
+                    // 나도 내 것을 알려준다. 그래야 상대가 좌표를 맞게 환산한다.
+                    //
+                    // 대기 상태에는 KvmSession 이 없어서 주기적으로 보낼 주체가 없다.
+                    // 그래서 받을 때마다 답하는 방식으로 대신한다.
+                    _ = SendMyScreenInfoAsync();
+                    return;
+
+                case MessageType.PairRequest:
+                    // 상대가 "코드는 이거다" 라고 보내왔다.
+                    HandlePairRequest(message.Value1);
+                    return;
+
+                case MessageType.PairResult:
+                    // 내가 보낸 코드에 대한 답이 왔다.
+                    // 기다리고 있던 쪽을 깨운다.
+                    _pairWaiter?.TrySetResult(message.Value1 == 1);
+                    return;
+
                 default:
                     _lastInputAt = DateTime.Now;
                     _receiver?.Apply(message);
                     return;
+            }
+        }
+
+        // 코드가 맞는지 확인하고 답한다.
+        private void HandlePairRequest(int code)
+        {
+            bool ok = code == _myCode;
+
+            _ = SendPairResultAsync(ok);
+
+            // 화면 갱신은 화면 담당 스레드에서 해야 한다.
+            Dispatcher.Invoke(() =>
+            {
+                ShowHint(ok
+                    ? $"{_peerItem?.Name} 이(가) 이 PC 에 연결했습니다."
+                    : "잘못된 코드로 연결 시도가 있었습니다.");
+            });
+        }
+
+        private async Task SendPairResultAsync(bool approved)
+        {
+            try
+            {
+                if (_peer != null)
+                {
+                    // ※ PeerConnection.SendAsync 가 아직 이 종류를 모른다.
+                    //    김기령님이 라우팅에 추가하면 그쪽으로 옮긴다.
+                    await _peer.Tcp.SendAsync(new InputMessage
+                    {
+                        Type = MessageType.PairResult,
+                        Value1 = approved ? 1 : 0
+                    });
+                }
+            }
+            catch
+            {
+                // 답장이 실패하면 상대가 시간 초과로 처리한다.
+            }
+        }
+
+        private async Task SendMyScreenInfoAsync()
+        {
+            try
+            {
+                if (_peer != null)
+                {
+                    // ※ PeerConnection.SendAsync 가 아직 ScreenInfo 를 모른다.
+                    //    김기령님이 라우팅에 추가하면 그쪽으로 옮긴다.
+                    await _peer.Tcp.SendAsync(new InputMessage
+                    {
+                        Type = MessageType.ScreenInfo,
+                        Value1 = _myWidth,
+                        Value2 = _myHeight
+                    });
+                }
+            }
+            catch
+            {
+                // 상대가 주기적으로 다시 물어보므로 실패해도 넘어간다.
             }
         }
 
@@ -253,23 +351,35 @@ namespace MultiPcKvm.Wpf
                 _session == null &&
                 (DateTime.Now - _lastInputAt).TotalSeconds < 2;
 
+            // 서로 조종을 허용했으면 버튼을 막지 않는다.
+            bool blockAction =
+                beingControlled && AllowMutualBox.IsChecked != true;
+
             foreach (DeviceItem d in _devices)
             {
                 bool isPeer = _peerItem != null && d.DeviceId == _peerItem.DeviceId;
-                d.IsControllingMe = isPeer && beingControlled;
 
-                if (d.IsControllingMe)
+                d.IsControllingMe = isPeer && blockAction;
+
+                if (isPeer && beingControlled)
                     d.StatusText = d.IpAddress + " · 이 기기가 내 PC 를 조종 중";
                 else if (!d.IsConnected)
                     d.StatusText = d.IpAddress;
             }
 
-            HintText.Text = beingControlled
-                ? "상대가 이 PC 를 조종하고 있습니다. 조종을 멈추면 다시 연결할 수 있습니다."
-                : _session != null
-                    ? "마우스를 화면 오른쪽 끝까지 밀면 상대 PC 로 넘어갑니다. " +
-                      "돌아오려면 상대 화면의 왼쪽 끝까지 미세요."
-                    : "연결할 기기의 [연결] 을 누르세요.";
+            // 잠깐 보여줘야 할 안내가 있으면 그게 사라질 때까지 덮어쓰지 않는다.
+            // 안 그러면 0.3초마다 지워져서 오류 메시지를 볼 수가 없다.
+            if (DateTime.Now >= _hintHoldUntil)
+            {
+                HintText.Text = beingControlled && !blockAction
+                    ? "상대가 이 PC 를 조종하고 있습니다. 서로 조종이 켜져 있어 나도 연결할 수 있습니다."
+                    : beingControlled
+                        ? "상대가 이 PC 를 조종하고 있습니다. 조종을 멈추면 다시 연결할 수 있습니다."
+                        : _session != null
+                            ? "마우스를 화면 오른쪽 끝까지 밀면 상대 PC 로 넘어갑니다. " +
+                              "돌아오려면 상대 화면의 왼쪽 끝까지 미세요."
+                            : "연결할 기기의 [연결] 을 누르세요.";
+            }
 
             // 3) 내가 조종 중이면 상태를 보여준다.
             if (_session != null && _connectedItem != null)
@@ -291,8 +401,15 @@ namespace MultiPcKvm.Wpf
                     ? " · 커서가 이 기기에 있음"
                     : "";
 
+                // 상대 화면 크기를 같이 보여준다.
+                //
+                // 이게 실제 상대 해상도와 다르면 커서가 화면 끝까지 못 가거나
+                // 화면 밖으로 나가려 한다. 눈으로 바로 확인할 수 있게 띄운다.
+                string screen =
+                    $"{_session.Router.RemoteWidth}×{_session.Router.RemoteHeight}";
+
                 _connectedItem.StatusText =
-                    $"{_connectedItem.IpAddress} · {state} · {latency}{where}";
+                    $"{screen} · {state} · {latency}{where}";
             }
 
             // 4) 재검색 요청 (LanDiscovery 가 주기적으로 뿌리게 한다)
@@ -303,9 +420,25 @@ namespace MultiPcKvm.Wpf
                 _rediscoverCount = 0;
                 _ = _discovery?.DiscoverAsync();
             }
+
+            // 5) 대기 상태일 때도 내 화면 크기를 주기적으로 알려준다.
+            //
+            //    상대가 보내온 것에 답만 하면, 그 첫 메시지가 유실됐을 때
+            //    영영 서로의 크기를 모르게 된다.
+            //    양쪽이 각자 보내면 한쪽만 도착해도 복구된다.
+            _screenInfoCount++;
+
+            if (_screenInfoCount >= 7)      // 0.3초 × 7 ≈ 2초
+            {
+                _screenInfoCount = 0;
+
+                if (_session == null && _peer?.IsTcpConnected == true)
+                    _ = SendMyScreenInfoAsync();
+            }
         }
 
         private int _rediscoverCount;
+        private int _screenInfoCount;
 
 
         // ── 연결 / 연결 끊기 ──────────────────────────────────
@@ -330,6 +463,14 @@ namespace MultiPcKvm.Wpf
 
         private async Task ConnectTo(DeviceItem item)
         {
+            // ── 1) 상대 화면에 뜬 코드를 입력받는다 ──
+            var dialog = new PairCodeWindow(item.Name) { Owner = this };
+
+            if (dialog.ShowDialog() != true)
+                return;
+
+            int code = dialog.Code;
+
             item.StatusText = "연결 중...";
 
             try
@@ -352,12 +493,30 @@ namespace MultiPcKvm.Wpf
                 {
                     item.StatusText = item.IpAddress + " · 연결 실패";
 
-                    HintText.Text =
+                    ShowHint(
                         "연결에 실패했습니다. 방화벽에서 45000 포트를 " +
-                        "차단하고 있지 않은지 확인하세요.";
+                        "차단하고 있지 않은지 확인하세요.", 8);
                     return;
                 }
 
+                // ── 2) 코드를 보내고 승인을 기다린다 ──
+                item.StatusText = "코드 확인 중...";
+
+                bool approved = await RequestPairAsync(code);
+
+                if (!approved)
+                {
+                    // 연결만 끊는다. 듣기는 유지해서 상대가 걸어올 수 있게 둔다.
+                    _peer.Disconnect();
+
+                    item.StatusText = item.IpAddress + " · 코드가 맞지 않음";
+                    ShowHint(
+                        "코드가 맞지 않습니다. 상대 PC 화면에 표시된 " +
+                        "4자리 숫자를 확인하세요.", 8);
+                    return;
+                }
+
+                // ── 3) 승인됐다. 조종을 시작한다 ──
                 _session = new KvmSession(
                     new WindowsInputCapture(),
                     new WindowsInputSender(),
@@ -387,10 +546,52 @@ namespace MultiPcKvm.Wpf
             catch (Exception ex)
             {
                 item.StatusText = item.IpAddress + " · 오류";
-                HintText.Text = "오류: " + ex.Message;
+                ShowHint("오류: " + ex.Message, 8);
                 Disconnect();
             }
         }
+
+        // 코드를 보내고 답을 기다린다.
+        private async Task<bool> RequestPairAsync(int code)
+        {
+            if (_peer == null)
+                return false;
+
+            _pairWaiter = new TaskCompletionSource<bool>();
+
+            try
+            {
+                // ※ PeerConnection.SendAsync 가 아직 이 종류를 모른다.
+                //    김기령님이 라우팅에 추가하면 그쪽으로 옮긴다.
+                await _peer.Tcp.SendAsync(new InputMessage
+                {
+                    Type = MessageType.PairRequest,
+                    Value1 = code
+                });
+            }
+            catch
+            {
+                _pairWaiter = null;
+                return false;
+            }
+
+            // 3초 안에 답이 안 오면 실패로 본다.
+            //
+            // Task.WhenAny = "둘 중 먼저 끝나는 쪽을 기다린다".
+            //   답이 먼저 오면 승인/거부, 시간이 먼저 지나면 시간 초과.
+            Task finished = await Task.WhenAny(
+                _pairWaiter.Task,
+                Task.Delay(3000));
+
+            bool approved =
+                finished == _pairWaiter.Task &&
+                _pairWaiter.Task.Result;
+
+            _pairWaiter = null;
+
+            return approved;
+        }
+
 
         // 조종만 멈춘다. 대기 상태는 유지해서 상대가 걸어올 수 있게 둔다.
         private void Disconnect()
@@ -436,6 +637,13 @@ namespace MultiPcKvm.Wpf
             _timer.Stop();
             TearDownPeer();
             _discovery?.Stop();
+        }
+
+        // 안내 문구를 몇 초간 붙잡아둔다.
+        private void ShowHint(string text, int seconds = 4)
+        {
+            HintText.Text = text;
+            _hintHoldUntil = DateTime.Now.AddSeconds(seconds);
         }
 
         [DllImport("user32.dll")]

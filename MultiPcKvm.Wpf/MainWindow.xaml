@@ -54,13 +54,34 @@
         <!-- ═══ 내 PC ═══════════════════════════════════════ -->
 
         <Border Grid.Row="0" Style="{StaticResource Card}">
-            <StackPanel>
-                <TextBlock Text="내 PC" Style="{StaticResource SectionTitle}" />
-                <TextBlock x:Name="MyNameText" Text="..."
-                           FontSize="15" FontWeight="SemiBold" />
-                <TextBlock x:Name="MyInfoText" Text="..."
-                           Style="{StaticResource Dim}" Margin="0,2,0,0" />
-            </StackPanel>
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                    <TextBlock Text="내 PC" Style="{StaticResource SectionTitle}" />
+                    <TextBlock x:Name="MyNameText" Text="..."
+                               FontSize="15" FontWeight="SemiBold" />
+                    <TextBlock x:Name="MyInfoText" Text="..."
+                               Style="{StaticResource Dim}" Margin="0,2,0,0" />
+                </StackPanel>
+
+                <!-- 연결 코드.
+                     상대가 이 PC 를 조종하려면 이 숫자를 입력해야 한다. -->
+                <Border Grid.Column="1" Background="#EEF2FF" CornerRadius="6"
+                        Padding="14,8" VerticalAlignment="Center">
+                    <StackPanel>
+                        <TextBlock Text="연결 코드" FontSize="10"
+                                   Foreground="#6366F1" HorizontalAlignment="Center" />
+                        <TextBlock x:Name="MyCodeText" Text="----"
+                                   FontSize="24" FontFamily="Consolas"
+                                   FontWeight="Bold" Foreground="#4F46E5"
+                                   HorizontalAlignment="Center" />
+                    </StackPanel>
+                </Border>
+            </Grid>
         </Border>
 
 
@@ -146,9 +167,22 @@
         <!-- ═══ 안내 / 상태 ═════════════════════════════════ -->
 
         <Border Grid.Row="3" Style="{StaticResource Card}" Margin="0,8,0,0">
-            <TextBlock x:Name="HintText" TextWrapping="Wrap"
-                       Style="{StaticResource Dim}"
-                       Text="연결할 기기의 [연결] 을 누르세요." />
+            <StackPanel>
+
+                <CheckBox x:Name="AllowMutualBox"
+                          Content="서로 조종 허용 (실험적)"
+                          FontSize="12" />
+                <TextBlock Style="{StaticResource Dim}" Margin="20,3,0,0"
+                           TextWrapping="Wrap"
+                           Text="두 PC 가 동시에 상대 쪽으로 넘어가면 양쪽 다 자기 키보드·마우스를 못 쓰게 됩니다. 각자 반대쪽 끝으로 커서를 밀면 돌아옵니다." />
+
+                <Separator Margin="0,10,0,8" />
+
+                <TextBlock x:Name="HintText" TextWrapping="Wrap"
+                           Style="{StaticResource Dim}"
+                           Text="연결할 기기의 [연결] 을 누르세요." />
+
+            </StackPanel>
         </Border>
 
     </Grid>

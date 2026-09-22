@@ -423,6 +423,19 @@ namespace MultiPcKvm.App
                     }
                     return;
 
+                case MessageType.ScreenInfo:
+                    // 상대가 자기 화면 크기를 알려줬다.
+                    //
+                    // 이 값으로 경계를 넘을 때의 좌표 환산이 정확해진다.
+                    // 이게 틀리면 커서가 상대 화면 밖으로 나가려 하거나,
+                    // 화면 일부에 도달하지 못한다.
+                    if (message.Value1 > 0 && message.Value2 > 0)
+                    {
+                        Router.RemoteWidth = message.Value1;
+                        Router.RemoteHeight = message.Value2;
+                    }
+                    return;
+
                 default:
                     // 진짜 입력이다. 이 PC에서 실행한다.
                     //
@@ -467,6 +480,19 @@ namespace MultiPcKvm.App
                     {
                         await SendPingAsync();
                         CheckPingTimeouts();
+
+                        // 몇 초마다 내 화면 크기를 알려준다.
+                        //
+                        // 한 번만 보내면 그 메시지가 유실됐을 때 영영 모른다.
+                        // 주기적으로 보내면 저절로 복구되고,
+                        // 중간에 해상도를 바꿔도 따라간다.
+                        _screenInfoCount++;
+
+                        if (_screenInfoCount >= 10)     // 0.2초 × 10 = 2초
+                        {
+                            _screenInfoCount = 0;
+                            await SendScreenInfoAsync();
+                        }
                     }
                     else
                     {
@@ -493,6 +519,33 @@ namespace MultiPcKvm.App
                 {
                     Console.WriteLine($"하트비트 오류: {ex.Message}");
                 }
+            }
+        }
+
+        // 10 으로 시작하는 이유:
+        //   연결되자마자 첫 하트비트에서 바로 한 번 보내려는 것이다.
+        //   0 으로 시작하면 2초 동안 상대 화면 크기를 모르는 채로 지낸다.
+        private int _screenInfoCount = 10;
+
+        // 내 화면 크기를 상대에게 알려준다.
+        private async Task SendScreenInfoAsync()
+        {
+            try
+            {
+                // 신뢰 채널(TCP)로 보낸다.
+                //
+                // ※ PeerConnection.SendAsync 가 아직 ScreenInfo 를 모른다.
+                //    김기령님이 라우팅에 추가하면 그쪽으로 옮긴다.
+                await _peer.Tcp.SendAsync(new InputMessage
+                {
+                    Type = MessageType.ScreenInfo,
+                    Value1 = Router.LocalWidth,
+                    Value2 = Router.LocalHeight
+                });
+            }
+            catch
+            {
+                // 다음 주기에 다시 보내므로 실패해도 그냥 넘어간다.
             }
         }
 
