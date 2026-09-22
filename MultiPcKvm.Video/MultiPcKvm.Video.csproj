@@ -1,7 +1,15 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <!-- 김기령님이 직접 실행하면서 개발할 수 있도록 콘솔 앱으로 둔다.
+         나중에 WPF 에 붙일 때가 되면 이 줄을 지워서 라이브러리로 바꾼다. -->
+    <OutputType>Exe</OutputType>
+
+    <!-- 화면 캡처(Windows Graphics Capture)는 Windows 10 1803 이상의
+         WinRT API 라서 그냥 net10.0 으로는 쓸 수 없다.
+         버전을 명시해야 관련 클래스가 보인다. -->
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
   </PropertyGroup>
