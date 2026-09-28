@@ -249,6 +249,10 @@ namespace MultiPcKvm.Windows
         // 걸러내지 않으면 "내가 만든 입력을 내가 다시 잡아서 또 보내는" 무한 반복이 된다.
         public const uint LLMHF_INJECTED = 0x00000001;
 
+        // 키보드 쪽의 같은 표시.
+        // 마우스(0x01)와 값이 다르니 섞어 쓰면 안 된다.
+        public const uint LLKHF_INJECTED = 0x00000010;
+
 
         // ── 메시지 루프 ────────────────────────────────────────
         //

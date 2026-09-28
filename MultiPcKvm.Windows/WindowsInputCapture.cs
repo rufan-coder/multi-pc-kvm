@@ -318,6 +318,17 @@ namespace MultiPcKvm.Windows
                 Win32.KBDLLHOOKSTRUCT data =
                     Marshal.PtrToStructure<Win32.KBDLLHOOKSTRUCT>(lParam);
 
+                // 상대가 보내서 내 PC 에 "만들어 넣은" 키인지 확인한다.
+                //
+                // 이런 키는 그냥 통과시킨다. 잡지도 않고 삼키지도 않는다.
+                //   · 잡으면: 상대가 보낸 키를 내가 다시 상대에게 돌려보낸다
+                //            → 서로 조종 중일 때 무한 반복
+                //   · 삼키면: 상대가 누른 키가 내 PC 에서 안 먹는다
+                bool injected = (data.flags & Win32.LLKHF_INJECTED) != 0;
+
+                if (injected)
+                    return Win32.CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
+
                 int what = (int)wParam;
 
                 // 눌렀나 뗐나에 따라 메시지 종류를 정한다.
@@ -438,9 +449,18 @@ namespace MultiPcKvm.Windows
                 // 여기서 막기 때문에 커서가 실제로 움직이지 않고,
                 // 그래서 위의 기준점이 계속 유효하다.
                 //
-                // injected 인 경우에도 막는다. 우리가 만든 입력이
-                // 내 PC 화면에 영향을 주면 안 되기 때문이다.
-                if (SwallowInput)
+                // ★ 단, 만들어진 입력(injected)은 막지 않는다.
+                //
+                // 예전에는 이것도 막았다. 그런데 내 PC 에서 만들어지는 입력은
+                // 전부 "상대가 보내서 내가 대신 눌러준 것" 뿐이다.
+                // 그걸 막으면 서로 조종할 때 이런 일이 생긴다:
+                //
+                //   A 커서가 B 에 가 있음 → A 는 삼키는 중
+                //   B 가 A 를 조종 → 이동은 SetCursorPos 라 후킹을 안 거쳐서 됨
+                //                  → 클릭은 SendInput 이라 A 의 후킹이 삼켜버림
+                //
+                // 그래서 "이동은 되는데 클릭이 안 먹는" 증상이 났다.
+                if (SwallowInput && !injected)
                     return (IntPtr)1;
             }
 

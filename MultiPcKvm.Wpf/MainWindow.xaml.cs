@@ -150,8 +150,27 @@ namespace MultiPcKvm.Wpf
             // 이미 목록에 있으면 정보만 갱신한다.
             DeviceItem? found = _devices.FirstOrDefault(d => d.DeviceId == pc.DeviceId);
 
+            // ID 로 못 찾았으면 IP 로 한 번 더 찾는다.
+            //
+            // 상대가 프로그램을 껐다 켜면 같은 PC 가 목록에 두 번 뜨던 원인:
+            //   LanDiscovery 가 켤 때마다 DeviceId 를 새로 뽑는다 (Guid.NewGuid).
+            //   그래서 다시 켠 PC 는 "처음 보는 기기" 로 들어오고,
+            //   예전 항목은 12초가 지나야 지워진다.
+            //   연결 중이던 기기면 아예 안 지워져서 계속 두 개로 남는다.
+            //
+            // 같은 공유기 안에서 한 IP 는 한 PC 만 쓸 수 있다.
+            // 그러니 IP 가 같으면 같은 PC 가 다시 켜진 것으로 본다.
+            //
+            // ※ 제대로 된 해결은 DeviceId 를 파일에 저장해서 매번 같은 값을 쓰는 것.
+            //    김기령님 쪽 작업이라 그 전까지 이걸로 막는다.
+            found ??= _devices.FirstOrDefault(d => d.IpAddress == pc.IpAddress);
+
             if (found != null)
             {
+                // 새 ID 로 갈아끼운다.
+                // 새 항목을 만드는 게 아니라 같은 항목을 고치는 것이라,
+                // 이 항목을 붙잡고 있는 연결(_peerItem, _connectedItem)도 그대로 유지된다.
+                found.DeviceId = pc.DeviceId;
                 found.Name = pc.ComputerName;
                 found.IpAddress = pc.IpAddress;
                 found.TcpPort = pc.TcpPort;
@@ -240,6 +259,38 @@ namespace MultiPcKvm.Wpf
             if (message.Type == MessageType.PairRequest)
             {
                 HandlePairRequest(message.Value1);
+                return;
+            }
+
+            if (message.Type == MessageType.Unpair)
+            {
+                // 상대가 "이제 그만 조종할게" 라고 알려왔다.
+                //
+                // 이걸 안 지우면 상대가 끊은 뒤에도 "조종당하는 중" 으로 남아서
+                // 내 [연결] 버튼이 계속 잠겨 있다.
+                _incomingPaired = false;
+
+                // 상대가 눌러놓고 간 키가 있으면 떼준다.
+                _receiver?.ReleaseAll();
+
+                // 화면을 건드리므로 화면 담당 스레드로 넘긴다.
+                //
+                // Invoke 가 아니라 InvokeAsync 를 쓰는 이유:
+                //   Invoke 는 화면 쪽 일이 끝날 때까지 이 네트워크 스레드를 붙잡는다.
+                //   아래 Disconnect 는 조종을 멈추느라 1초 가까이 걸릴 수 있어서
+                //   그동안 다음 메시지를 못 받게 된다. 맡기기만 하고 바로 돌아간다.
+                Dispatcher.InvokeAsync(() =>
+                {
+                    // 서로 조종 중이었다면 나도 같이 멈춘다.
+                    // 한쪽에서 끊었는데 반대 방향은 살아 있으면 끊은 게 아니다.
+                    //
+                    // notifyPeer: false — 상대는 이미 끊었으니 다시 알릴 필요 없다.
+                    //                    알리면 서로 "끊어" 를 주고받으며 핑퐁이 된다.
+                    if (_session != null)
+                        Disconnect(notifyPeer: false);
+
+                    ShowHint($"{_peerItem?.Name} 이(가) 연결을 끊었습니다.");
+                });
                 return;
             }
 
@@ -786,11 +837,33 @@ namespace MultiPcKvm.Wpf
 
 
         // 조종만 멈춘다. 대기 상태는 유지해서 상대가 걸어올 수 있게 둔다.
-        private void Disconnect()
+        //
+        // notifyPeer: 상대에게 "그만 조종할게" 를 보낼지.
+        //   내가 끊을 때는 보낸다. 상대가 끊어서 따라 끊을 때는 안 보낸다.
+        private void Disconnect(bool notifyPeer = true)
         {
+            bool wasControlling = _session != null;
+
             // KvmSession.Stop() 이 삼키기를 풀고 눌린 키를 정리한다.
             _session?.Stop();
             _session = null;
+
+            // 일부러 끊었으니 자동으로 다시 붙으면 안 된다.
+            _lastCode = -1;
+
+            // 상대에게 알린다.
+            //
+            // TCP 줄은 끊지 않는다. 줄을 끊으면 상대가 "사고로 끊겼다" 고 보고
+            // 자동으로 다시 붙어버린다. 그리고 상대가 나를 조종하는 줄이기도 하다.
+            if (wasControlling && notifyPeer)
+            {
+                _ = SendUnpairAsync();
+
+                // 서로 조종 중이었다면 상대도 이 신호를 받고 멈춘다.
+                // 그러니 "상대가 나를 조종 중" 표시도 지금 지운다.
+                // 안 지우면 내 [연결] 버튼이 잠긴 채로 남는다.
+                _incomingPaired = false;
+            }
 
             if (_connectedItem != null)
             {
@@ -800,6 +873,26 @@ namespace MultiPcKvm.Wpf
             }
 
             HintText.Text = "연결할 기기의 [연결] 을 누르세요.";
+        }
+
+        private async Task SendUnpairAsync()
+        {
+            try
+            {
+                if (_peer != null)
+                {
+                    // ※ PeerConnection.SendAsync 가 아직 이 종류를 모른다.
+                    //    김기령님이 라우팅에 추가하면 그쪽으로 옮긴다.
+                    await _peer.Tcp.SendAsync(new InputMessage
+                    {
+                        Type = MessageType.Unpair
+                    });
+                }
+            }
+            catch
+            {
+                // 못 보내도 괜찮다. 상대는 줄이 끊기면 알아서 정리한다.
+            }
         }
 
         // 대기 상태까지 완전히 내린다.
