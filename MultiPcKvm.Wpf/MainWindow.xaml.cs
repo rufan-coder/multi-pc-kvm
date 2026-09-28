@@ -137,7 +137,28 @@ namespace MultiPcKvm.Wpf
                     Dispatcher.Invoke(() => OnDeviceFound(pc));
                 };
 
+                // 검색 도중 오류가 나면 화면에 띄운다.
+                //
+                // 예전에는 검색이 조용히 실패해서 화면에 "검색 중..." 만 떠 있었다.
+                // 원인을 알 수가 없어서 cmd 로 포트를 직접 확인해야 했다.
+                // 김기령님이 오류를 밖으로 알려주게 바꿔줘서 여기서 받는다.
+                //
+                // 이것도 네트워크 스레드에서 오므로 화면 담당 스레드로 넘긴다.
+                _discovery.ErrorOccurred += (where, ex) =>
+                {
+                    Dispatcher.InvokeAsync(() =>
+                        ShowHint($"{where}: {ex.Message}", 8));
+                };
+
+                // StartAsync 는 실패하면 예외를 던진다. (아래 catch 로 온다)
+                // 흔한 원인: 45001 포트를 다른 프로그램이 쓰는 중
                 await _discovery.StartAsync(Constants.InputPort);
+
+                // 이 PC 의 고정 ID 를 파일에 저장하지 못했으면 알려준다.
+                // 동작은 하지만, 다음에 켤 때 ID 가 바뀌어서
+                // 상대 목록에 이 PC 가 새 기기처럼 뜰 수 있다.
+                if (DeviceIdentity.LastError != null)
+                    ShowHint(DeviceIdentity.LastError, 8);
             }
             catch (Exception ex)
             {
@@ -150,19 +171,19 @@ namespace MultiPcKvm.Wpf
             // 이미 목록에 있으면 정보만 갱신한다.
             DeviceItem? found = _devices.FirstOrDefault(d => d.DeviceId == pc.DeviceId);
 
-            // ID 로 못 찾았으면 IP 로 한 번 더 찾는다.
+            // ID 로 못 찾았으면 IP 로 한 번 더 찾는다. (예비 장치)
             //
-            // 상대가 프로그램을 껐다 켜면 같은 PC 가 목록에 두 번 뜨던 원인:
-            //   LanDiscovery 가 켤 때마다 DeviceId 를 새로 뽑는다 (Guid.NewGuid).
-            //   그래서 다시 켠 PC 는 "처음 보는 기기" 로 들어오고,
-            //   예전 항목은 12초가 지나야 지워진다.
-            //   연결 중이던 기기면 아예 안 지워져서 계속 두 개로 남는다.
+            // 예전에는 LanDiscovery 가 켤 때마다 DeviceId 를 새로 뽑아서
+            // 상대가 프로그램을 껐다 켜면 같은 PC 가 목록에 두 번 떴다.
+            // 지금은 DeviceIdentity 가 ID 를 파일에 저장해서 매번 같은 값을 쓰므로
+            // 대부분 위의 ID 검색에서 찾는다.
             //
-            // 같은 공유기 안에서 한 IP 는 한 PC 만 쓸 수 있다.
-            // 그러니 IP 가 같으면 같은 PC 가 다시 켜진 것으로 본다.
+            // 그래도 남겨두는 경우:
+            //   · 상대 PC 가 아직 예전 버전일 때
+            //   · 상대 PC 가 ID 파일 저장에 실패했을 때 (DeviceIdentity.LastError)
             //
-            // ※ 제대로 된 해결은 DeviceId 를 파일에 저장해서 매번 같은 값을 쓰는 것.
-            //    김기령님 쪽 작업이라 그 전까지 이걸로 막는다.
+            // 같은 공유기 안에서 한 IP 는 한 PC 만 쓸 수 있으니,
+            // IP 가 같으면 같은 PC 가 다시 켜진 것으로 본다.
             found ??= _devices.FirstOrDefault(d => d.IpAddress == pc.IpAddress);
 
             if (found != null)
@@ -352,9 +373,8 @@ namespace MultiPcKvm.Wpf
             {
                 if (_peer != null)
                 {
-                    // ※ PeerConnection.SendAsync 가 아직 이 종류를 모른다.
-                    //    김기령님이 라우팅에 추가하면 그쪽으로 옮긴다.
-                    await _peer.Tcp.SendAsync(new InputMessage
+                    // PeerConnection 이 종류를 보고 알아서 TCP 로 보낸다.
+                    await _peer.SendAsync(new InputMessage
                     {
                         Type = MessageType.PairResult,
                         Value1 = approved ? 1 : 0
@@ -373,9 +393,8 @@ namespace MultiPcKvm.Wpf
             {
                 if (_peer != null)
                 {
-                    // ※ PeerConnection.SendAsync 가 아직 ScreenInfo 를 모른다.
-                    //    김기령님이 라우팅에 추가하면 그쪽으로 옮긴다.
-                    await _peer.Tcp.SendAsync(new InputMessage
+                    // PeerConnection 이 종류를 보고 알아서 TCP 로 보낸다.
+                    await _peer.SendAsync(new InputMessage
                     {
                         Type = MessageType.ScreenInfo,
                         Value1 = _myWidth,
@@ -804,9 +823,8 @@ namespace MultiPcKvm.Wpf
 
             try
             {
-                // ※ PeerConnection.SendAsync 가 아직 이 종류를 모른다.
-                //    김기령님이 라우팅에 추가하면 그쪽으로 옮긴다.
-                await _peer.Tcp.SendAsync(new InputMessage
+                // PeerConnection 이 종류를 보고 알아서 TCP 로 보낸다.
+                await _peer.SendAsync(new InputMessage
                 {
                     Type = MessageType.PairRequest,
                     Value1 = code
@@ -881,9 +899,8 @@ namespace MultiPcKvm.Wpf
             {
                 if (_peer != null)
                 {
-                    // ※ PeerConnection.SendAsync 가 아직 이 종류를 모른다.
-                    //    김기령님이 라우팅에 추가하면 그쪽으로 옮긴다.
-                    await _peer.Tcp.SendAsync(new InputMessage
+                    // PeerConnection 이 종류를 보고 알아서 TCP 로 보낸다.
+                    await _peer.SendAsync(new InputMessage
                     {
                         Type = MessageType.Unpair
                     });

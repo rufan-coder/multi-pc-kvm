@@ -569,9 +569,8 @@ namespace MultiPcKvm.App
             {
                 // 신뢰 채널(TCP)로 보낸다.
                 //
-                // ※ PeerConnection.SendAsync 가 아직 ScreenInfo 를 모른다.
-                //    김기령님이 라우팅에 추가하면 그쪽으로 옮긴다.
-                await _peer.Tcp.SendAsync(new InputMessage
+                // PeerConnection 이 종류를 보고 알아서 TCP 로 보낸다.
+                await _peer.SendAsync(new InputMessage
                 {
                     Type = MessageType.ScreenInfo,
                     Value1 = Router.LocalWidth,
