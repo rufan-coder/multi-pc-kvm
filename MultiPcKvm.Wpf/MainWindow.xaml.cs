@@ -461,26 +461,40 @@ namespace MultiPcKvm.Wpf
 
         private void Tick()
         {
+            // 0) 지금 연결이 살아 있는가. (내가 조종 중이든, 조종당하는 중이든)
+            //    이 동안에는 검색을 쉰다. 아래 6) 에 이유를 적어뒀다.
+            bool linkBusy = IsLinkBusy();
+
             // 1) 한동안 응답이 없는 기기는 목록에서 지운다.
             //    PC 가 꺼졌거나 프로그램을 닫았을 수 있다.
             //    단, 지금 연결 중인 기기는 남겨둔다.
-            DateTime limit = DateTime.Now.AddSeconds(-12);
-
-            for (int i = _devices.Count - 1; i >= 0; i--)
+            //
+            //    연결 중에는 아예 지우지 않는다.
+            //    검색을 쉬는 동안에는 대답도 안 오니까, 그대로 두면
+            //    12초 뒤 멀쩡한 기기가 목록에서 사라진다.
+            //    (특히 조종당하는 쪽은 상대 항목이 "연결됨" 표시가 없어서 지워진다)
+            if (!linkBusy)
             {
-                DeviceItem d = _devices[i];
+                DateTime limit = DateTime.Now.AddSeconds(-12);
 
-                if (!d.IsConnected && d.LastSeen < limit)
-                    _devices.RemoveAt(i);
+                for (int i = _devices.Count - 1; i >= 0; i--)
+                {
+                    DeviceItem d = _devices[i];
+
+                    if (!d.IsConnected && d.LastSeen < limit)
+                        _devices.RemoveAt(i);
+                }
             }
 
             EmptyPanel.Visibility = _devices.Count == 0
                 ? Visibility.Visible
                 : Visibility.Collapsed;
 
-            SearchingText.Text = _devices.Count == 0
-                ? "검색 중..."
-                : $"{_devices.Count}대 발견";
+            SearchingText.Text = linkBusy
+                ? "연결 중 · 검색 쉬는 중"
+                : _devices.Count == 0
+                    ? "검색 중..."
+                    : $"{_devices.Count}대 발견";
 
             // 2) 줄이 끊겼으면 "누가 걸었는지" 기억도 지운다.
             //    안 지우면 상대가 프로그램을 껐는데도 계속 조종당하는 줄 안다.
@@ -592,12 +606,23 @@ namespace MultiPcKvm.Wpf
             {
                 _rediscoverCount = 0;
 
-                // 이전 검색이 아직 돌고 있으면 새로 시작하지 않는다.
+                // 연결이 살아 있는 동안에는 검색을 쉰다.
                 //
-                // 검색은 이제 같은 망 IP 250여 개에 하나씩 직접 보낸다.
+                // 검색은 이제 브로드캐스트 1개 + 같은 망 IP 250여 개에 하나씩 보낸다.
+                // 없는 IP 로 보내면 Windows 가 먼저 "이 IP 누구야?"(ARP) 를
+                // 브로드캐스트로 묻는다. 와이파이는 브로드캐스트를 가장 느린 속도로
+                // 보내서, 수백 개가 몰리면 그동안 공중을 차지한다.
+                // 그 사이 마우스 신호와 Ping 이 줄을 서서 지연이 튄다.
+                // (같은 강의실에서 예전 5ms → 검색 추가 후 10~50ms)
+                //
+                // 연결 중에는 새 기기를 찾을 일이 없으니 쉬어도 잃는 게 없다.
+                // 연결이 끊기면(linkBusy = false) 바로 다시 찾기 시작한다.
+                //
+                // 이전 검색이 아직 돌고 있을 때도 새로 시작하지 않는다.
                 // 시험해보니 환경에 따라 한 번에 3초 넘게 걸리기도 했다.
                 // 3초마다 무조건 새로 부르면 안 끝난 검색 위에 계속 쌓인다.
-                if (_discovery != null &&
+                if (!linkBusy &&
+                    _discovery != null &&
                     (_discoverTask == null || _discoverTask.IsCompleted))
                 {
                     _discoverTask = _discovery.DiscoverAsync();
@@ -639,6 +664,16 @@ namespace MultiPcKvm.Wpf
             _session == null &&
             (_incomingPaired ||
              (DateTime.Now - _lastInputAt).TotalSeconds < 2);
+
+        // 두 PC 사이 연결이 실제로 살아 있는가.
+        //
+        // "조종 관계가 있다" 만 보면 안 되고 줄이 살아 있어야 한다.
+        // 줄이 끊겨 재연결 중일 때는 검색을 다시 해야 한다.
+        // 상대가 프로그램을 다시 켜서 IP 가 바뀌었을 수도 있기 때문이다.
+        private bool IsLinkBusy() =>
+            _peer != null &&
+            _peer.IsTcpConnected &&
+            (_session != null || _incomingPaired);
 
 
         // ── 연결 / 연결 끊기 ──────────────────────────────────
