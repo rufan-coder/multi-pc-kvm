@@ -591,7 +591,17 @@ namespace MultiPcKvm.Wpf
             if (_rediscoverCount >= 10)     // 0.3초 × 10 = 3초
             {
                 _rediscoverCount = 0;
-                _ = _discovery?.DiscoverAsync();
+
+                // 이전 검색이 아직 돌고 있으면 새로 시작하지 않는다.
+                //
+                // 검색은 이제 같은 망 IP 250여 개에 하나씩 직접 보낸다.
+                // 시험해보니 환경에 따라 한 번에 3초 넘게 걸리기도 했다.
+                // 3초마다 무조건 새로 부르면 안 끝난 검색 위에 계속 쌓인다.
+                if (_discovery != null &&
+                    (_discoverTask == null || _discoverTask.IsCompleted))
+                {
+                    _discoverTask = _discovery.DiscoverAsync();
+                }
             }
 
             // 7) 대기 상태일 때도 내 화면 크기를 주기적으로 알려준다.
@@ -612,6 +622,9 @@ namespace MultiPcKvm.Wpf
 
         private int _rediscoverCount;
         private int _screenInfoCount;
+
+        // 지금 돌고 있는 검색. 끝나기 전에는 다음 검색을 시작하지 않는다.
+        private Task? _discoverTask;
 
         // 상대가 지금 내 PC 를 조종 중인가.
         //
