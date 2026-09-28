@@ -108,6 +108,23 @@ namespace MultiPcKvm.Network.Transport
             _udpClient != null &&
             _hasRemoteEndPoint;
 
+        /// <summary>
+        /// 상대 주소가 설정돼 있는지 (소켓 상태와 무관)
+        ///
+        /// IsConnected 가 false 일 때 원인 구분용:
+        ///   HasRemoteEndPoint == true  → 소켓(포트) 문제
+        ///   HasRemoteEndPoint == false → 상대 미설정
+        /// </summary>
+        public bool HasRemoteEndPoint =>
+            _hasRemoteEndPoint;
+
+        /// <summary>
+        /// 마지막 StartListening 실패 원인 (성공하면 null)
+        ///
+        /// 예: "포트 45000: 각 소켓 주소는 하나만 사용할 수 있습니다..."
+        /// </summary>
+        public string? LastListenError { get; private set; }
+
 
         // =========================================================
         // 생성자
@@ -170,11 +187,20 @@ namespace MultiPcKvm.Network.Transport
                 {
                     // 이미 다른 포트에 Bind되어 있다면
                     // 잘못된 재사용을 막는다.
+                    //
+                    // 여기서 예외를 던지면 아래 catch 가
+                    // 잘 쓰고 있던 소켓까지 닫아버리므로
+                    // 오류만 기록하고 그대로 둔다.
                     if (_localPort != port)
                     {
-                        throw new InvalidOperationException(
+                        LastListenError =
                             $"UDP 소켓이 이미 {_localPort}번 포트에 " +
-                            $"Bind되어 있습니다.");
+                            $"Bind되어 있습니다. (요청 포트 {port})";
+
+                        Console.WriteLine(
+                            $"UDP Listen 시작 실패: {LastListenError}");
+
+                        return;
                     }
 
                     StartReceiveLoopIfNeeded();
@@ -186,15 +212,25 @@ namespace MultiPcKvm.Network.Transport
 
                 EnsureSocket(_localPort);
 
+                LastListenError = null;
+
                 Console.WriteLine(
                     $"UDP Listen 시작: {_localPort}");
             }
             catch (Exception ex)
             {
-                Console.WriteLine(
-                    $"UDP Listen 시작 실패: {ex.Message}");
+                LastListenError =
+                    $"포트 {port}: {ex.Message}";
 
-                StopListening();
+                Console.WriteLine(
+                    $"UDP Listen 시작 실패 (포트 {port}): {ex.Message}");
+
+                // 소켓만 정리한다.
+                //
+                // StopListening() 을 부르면 생성자에서 넣어둔
+                // 상대 주소(_remoteEndPoint)까지 지워져서
+                // 포트 충돌인데도 "상대 미설정"처럼 보였다.
+                CloseSocket();
             }
         }
 
@@ -945,7 +981,37 @@ namespace MultiPcKvm.Network.Transport
         // UDP Listen 완전 종료
         // =========================================================
 
+        /// <summary>
+        /// UDP 수신을 완전히 종료한다.
+        ///
+        /// 소켓 + 상대 주소 + Sequence 를 모두 초기화한다.
+        /// </summary>
         public void StopListening()
+        {
+            CloseSocket();
+
+            _remoteEndPoint = null;
+            _hasRemoteEndPoint = false;
+
+            _sendSequence = 0;
+
+            _lastReceivedSequence = 0;
+            _hasReceivedSequence = false;
+        }
+
+
+        // =========================================================
+        // 소켓만 정리
+        // =========================================================
+
+        /// <summary>
+        /// 소켓 / 수신 루프 / 통계 타이머만 정리한다.
+        ///
+        /// 상대 주소(_remoteEndPoint)는 그대로 남긴다.
+        /// → StartListening 실패 후에도 상대 설정 정보가 유지되어
+        ///   다시 StartListening 하면 바로 사용할 수 있다.
+        /// </summary>
+        private void CloseSocket()
         {
             try
             {
@@ -967,14 +1033,6 @@ namespace MultiPcKvm.Network.Transport
                 _receiveLoopStarted = false;
 
                 StopStatisticsTimer();
-
-                _remoteEndPoint = null;
-                _hasRemoteEndPoint = false;
-
-                _sendSequence = 0;
-
-                _lastReceivedSequence = 0;
-                _hasReceivedSequence = false;
             }
         }
 

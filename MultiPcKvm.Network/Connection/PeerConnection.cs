@@ -13,6 +13,12 @@ namespace MultiPcKvm.Network.Connection
     /// - KeyDown
     /// - KeyUp
     /// - MouseButton
+    /// - Ping
+    /// - Pong
+    /// - ScreenInfo
+    /// - PairRequest
+    /// - PairResult
+    /// - Unpair
     ///
     /// UDP:
     /// - MouseMove
@@ -300,6 +306,12 @@ namespace MultiPcKvm.Network.Connection
 
                 // -------------------------------------------------
                 // TCP
+                //
+                // 입력 이벤트 + 제어 메시지는 순서/도착이 보장돼야 하므로
+                // 전부 TCP 로 보낸다.
+                //
+                // ScreenInfo / PairRequest / PairResult / Unpair 도 여기.
+                // (App 쪽 peer.Tcp.SendAsync 우회 → peer.SendAsync 로 되돌려도 됨)
                 // -------------------------------------------------
 
                 case MessageType.MouseButton:
@@ -311,6 +323,14 @@ namespace MultiPcKvm.Network.Connection
                 case MessageType.Ping:
 
                 case MessageType.Pong:
+
+                case MessageType.ScreenInfo:
+
+                case MessageType.PairRequest:
+
+                case MessageType.PairResult:
+
+                case MessageType.Unpair:
 
                     await Tcp.SendAsync(
                         message);
