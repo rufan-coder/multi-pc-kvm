@@ -74,6 +74,29 @@ namespace MultiPcKvm.Wpf
         // 버튼을 누를 수 있는가
         public bool CanAct => !IsLocked;
 
+        // DB 에 저장된 신뢰 기기인가. (한 번 연결 코드를 통과한 기기)
+        //
+        // 저장된 기기는 꺼져 있어도 목록에서 지우지 않고 "오프라인" 으로 남긴다.
+        // 화면에 [삭제] 버튼이 보이는 것도 저장된 기기뿐이다.
+        private bool _isSaved;
+        public bool IsSaved
+        {
+            get => _isSaved;
+            set => Set(ref _isSaved, value);
+        }
+
+        // 지금 검색에 잡히는가. (프로그램이 켜져 있는가)
+        //
+        // 처음부터 검색으로 찾은 기기는 true 로 시작한다.
+        // 저장된 기기를 목록에 미리 띄울 때는 false 로 시작하고,
+        // 검색에 잡히는 순간 true 가 된다.
+        private bool _isOnline = true;
+        public bool IsOnline
+        {
+            get => _isOnline;
+            set => Set(ref _isOnline, value);
+        }
+
         // 버튼에 표시될 글자
         public string ActionText => IsConnected ? "연결 끊기" : "연결";
 

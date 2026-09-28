@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using MultiPcKvm.App;
+using MultiPcKvm.App.Storage;
 using MultiPcKvm.Common;
 using MultiPcKvm.Network.Configuration;
 using MultiPcKvm.Network.Connection;
@@ -39,11 +40,23 @@ Console.WriteLine("========================================");
 Console.WriteLine();
 Console.WriteLine("  [1] 조종하는 쪽   (내 마우스로 상대를 조작)");
 Console.WriteLine("  [2] 조종당하는 쪽 (받아서 실행만)");
+Console.WriteLine("  [3] 저장된 기기 DB 시연 (4주차 CRUD)");
 Console.WriteLine();
 Console.Write("번호 선택: ");
 
 string role = Console.ReadLine()?.Trim() ?? "2";
 Console.WriteLine();
+
+
+// ═════════════════════════════════════════════════════════════
+//  DB 시연 — 네트워크·후킹 없이 저장소만 확인한다.
+//  자세한 내용은 Storage/DeviceStoreDemo.cs 참고.
+// ═════════════════════════════════════════════════════════════
+if (role == "3")
+{
+    DeviceStoreDemo.Run();
+    return;
+}
 
 // 두 PC 모두 45000 / 45001 을 쓴다.
 var config = new NetworkConfig();

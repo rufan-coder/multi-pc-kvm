@@ -7,6 +7,12 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
+  <!-- 로컬 DB (신뢰 기기 저장). 3주차 기술 명세서에서 정한 SQLite.
+       VS 가 빌드할 때 NuGet 에서 자동으로 받아온다. 따로 설치할 필요 없다. -->
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.0" />
+  </ItemGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\MultiPcKvm.Common\MultiPcKvm.Common.csproj" />
     <ProjectReference Include="..\MultiPcKvm.Network\MultiPcKvm.Network.csproj" />

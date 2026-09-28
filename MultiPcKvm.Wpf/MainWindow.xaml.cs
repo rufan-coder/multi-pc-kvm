@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Threading;
 using MultiPcKvm.App;
+using MultiPcKvm.App.Storage;
 using MultiPcKvm.Common;
 using MultiPcKvm.Network.Configuration;
 using MultiPcKvm.Network.Connection;
@@ -34,6 +35,10 @@ namespace MultiPcKvm.Wpf
         private readonly ObservableCollection<DeviceItem> _devices = new();
 
         private LanDiscovery? _discovery;
+
+        // 신뢰 기기 저장소 (SQLite). 열기에 실패하면 null 이고,
+        // 그래도 연결 기능은 그대로 동작한다. 저장만 안 될 뿐이다.
+        private DeviceRepository? _store;
 
         // 상대와의 연결.
         //
@@ -124,6 +129,13 @@ namespace MultiPcKvm.Wpf
 
         private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
         {
+            // 저장된 기기를 먼저 목록에 띄운다. (검색보다 먼저)
+            //
+            // 순서가 중요한 이유:
+            //   검색이 먼저 돌면 같은 기기가 "새로 찾은 기기" 로 먼저 들어가고,
+            //   그다음 저장된 기기가 또 들어가서 두 줄이 된다.
+            OpenStore();
+
             try
             {
                 _discovery = new LanDiscovery();
@@ -184,10 +196,19 @@ namespace MultiPcKvm.Wpf
             //
             // 같은 공유기 안에서 한 IP 는 한 PC 만 쓸 수 있으니,
             // IP 가 같으면 같은 PC 가 다시 켜진 것으로 본다.
-            found ??= _devices.FirstOrDefault(d => d.IpAddress == pc.IpAddress);
+            //
+            // ★ 단, 저장된 기기는 IP 로 찾지 않는다.
+            //   저장된 기기의 IP 는 "마지막으로 봤을 때" 의 값이다.
+            //   그 PC 가 꺼진 사이 공유기가 같은 IP 를 다른 PC 에 줬을 수 있다.
+            //   IP 로 합치면 남의 PC 가 내 신뢰 기기의 ID 를 덮어쓰게 된다.
+            found ??= _devices.FirstOrDefault(d => !d.IsSaved && d.IpAddress == pc.IpAddress);
 
             if (found != null)
             {
+                // 이름이나 IP 가 바뀌었는지 덮어쓰기 전에 확인해둔다.
+                bool changed = found.Name != pc.ComputerName ||
+                               found.IpAddress != pc.IpAddress;
+
                 // 새 ID 로 갈아끼운다.
                 // 새 항목을 만드는 게 아니라 같은 항목을 고치는 것이라,
                 // 이 항목을 붙잡고 있는 연결(_peerItem, _connectedItem)도 그대로 유지된다.
@@ -196,6 +217,18 @@ namespace MultiPcKvm.Wpf
                 found.IpAddress = pc.IpAddress;
                 found.TcpPort = pc.TcpPort;
                 found.LastSeen = DateTime.Now;
+                found.IsOnline = true;
+
+                // 저장된 기기인데 이름·IP 가 바뀌었으면 DB 도 고친다. (U)
+                // 매번 쓰지 않고 바뀌었을 때만 쓴다. 검색 대답은 3초마다 오기 때문이다.
+                if (found.IsSaved && changed)
+                    UpdateSavedDevice(found);
+
+                // 꺼져 있던 저장된 기기가 방금 켜졌다면 대기 상태로 들어간다.
+                // (처음 찾은 기기는 아래에서 들어가는데, 저장된 기기는 여기로 온다)
+                if (_peer == null)
+                    EnsureStandby(found);
+
                 return;
             }
 
@@ -215,6 +248,142 @@ namespace MultiPcKvm.Wpf
             // 이래야 상대가 연결해 왔을 때 받아줄 수 있다.
             EnsureStandby(item);
         }
+
+
+        // ── 저장된 기기 (DB) ──────────────────────────────────
+        //
+        // 여기 있는 함수들이 화면과 DeviceRepository 를 잇는다.
+        // SQL 은 전부 DeviceRepository 안에 있고, 여기서는 결과만 받아서 화면에 반영한다.
+        //
+        //   켤 때           OpenStore          → R (목록)
+        //   연결 코드 통과   SaveTrustedDevice  → C 또는 U
+        //   이름·IP 변경    UpdateSavedDevice  → R (한 대) + U
+        //   [삭제] 버튼     DeleteDevice_Click → D
+
+        // DB 를 열고 저장된 기기를 목록에 "오프라인" 으로 띄운다.
+        private void OpenStore()
+        {
+            try
+            {
+                var db = new KvmDatabase(KvmDatabase.DefaultPath);
+                db.EnsureCreated();
+                _store = new DeviceRepository(db);
+
+                foreach (TrustedDevice saved in _store.GetAll())
+                {
+                    // 신뢰가 취소된 기기(is_trusted = 0)는 띄우지 않는다.
+                    if (!saved.IsTrusted)
+                        continue;
+
+                    _devices.Add(new DeviceItem
+                    {
+                        DeviceId = saved.DeviceId,
+                        Name = saved.DeviceName,
+                        IpAddress = saved.LastIp ?? "",
+                        TcpPort = Constants.InputPort,
+                        IsSaved = true,
+                        IsOnline = false,       // 검색에 잡히기 전까지는 꺼진 걸로 본다
+                        LastSeen = DateTime.MinValue,
+                        StatusText = OfflineText(saved.LastSeenAt),
+                    });
+                }
+            }
+            catch (Exception ex)
+            {
+                // DB 가 없어도 연결 기능은 돌아가야 한다. 저장만 포기한다.
+                _store = null;
+                ShowHint("저장된 기기 목록을 열지 못했습니다: " + ex.Message, 8);
+            }
+        }
+
+        // 연결 코드를 통과한 기기를 저장한다.
+        //
+        // 조종하는 쪽: 내가 코드를 넣어 통과했을 때
+        // 조종당하는 쪽: 상대가 내 코드를 맞혔을 때
+        // 둘 다 저장한다. 서로 한 번 확인한 사이이기 때문이다.
+        private void SaveTrustedDevice(DeviceItem item)
+        {
+            if (_store == null)
+                return;
+
+            StoreResult result = _store.SavePaired(item.DeviceId, item.Name, item.IpAddress);
+
+            if (result == StoreResult.Created || result == StoreResult.Ok)
+                item.IsSaved = true;
+            else
+                ShowHint("기기를 저장하지 못했습니다: " + _store.LastMessage, 5);
+        }
+
+        // 저장된 기기의 이름·IP 가 바뀌었을 때 DB 를 고친다.
+        private void UpdateSavedDevice(DeviceItem item)
+        {
+            if (_store == null)
+                return;
+
+            // 먼저 DB 의 현재 값을 읽어온다. (R)
+            // 바뀐 칸만 고치고 나머지(처음 연결한 날 등)는 그대로 두기 위해서다.
+            TrustedDevice? saved = _store.Find(item.DeviceId);
+
+            if (saved == null)
+                return;         // 그사이 삭제됐다
+
+            saved.DeviceName = item.Name;
+            saved.LastIp = item.IpAddress;
+
+            _store.Update(saved);
+        }
+
+        // [삭제] 버튼
+        private void DeleteDevice_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is not FrameworkElement fe || fe.Tag is not DeviceItem item)
+                return;
+
+            if (_store == null)
+                return;
+
+            // 연결 중인 기기는 못 지운다.
+            // 지우는 순간 상대가 "저장 안 된 기기" 가 되는데, 연결은 살아 있어서 헷갈린다.
+            if (item.IsConnected ||
+                (item == _peerItem && _peer?.IsTcpConnected == true))
+            {
+                ShowHint("연결 중인 기기는 삭제할 수 없습니다. 먼저 연결을 끊으세요.", 4);
+                return;
+            }
+
+            MessageBoxResult answer = MessageBox.Show(
+                $"{item.Name} 을(를) 저장된 기기에서 삭제할까요?\n다음에 연결할 때 코드를 다시 입력해야 합니다.",
+                "기기 삭제",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question);
+
+            if (answer != MessageBoxResult.Yes)
+                return;
+
+            StoreResult result = _store.Delete(item.DeviceId);
+
+            // 404 여도 화면에서는 지운다. 어차피 DB 에 없다는 뜻이다.
+            if (result != StoreResult.Ok && result != StoreResult.NotFound)
+            {
+                ShowHint("삭제하지 못했습니다: " + _store.LastMessage, 5);
+                return;
+            }
+
+            item.IsSaved = false;
+
+            // 꺼져 있는 기기면 목록에서도 뺀다.
+            // 켜져 있는 기기는 검색에 잡히고 있으니 "저장 안 된 기기" 로 남긴다.
+            if (!item.IsOnline)
+                _devices.Remove(item);
+
+            ShowHint($"{item.Name} 을(를) 저장된 기기에서 삭제했습니다.", 4);
+        }
+
+        // 꺼져 있는 저장된 기기의 상태 글자
+        private static string OfflineText(DateTime? lastSeenUtc) =>
+            lastSeenUtc.HasValue
+                ? $"오프라인 · 마지막 연결 {lastSeenUtc.Value.ToLocalTime():M/d HH:mm}"
+                : "오프라인";
 
 
         // ── 대기 상태 ─────────────────────────────────────────
@@ -379,6 +548,11 @@ namespace MultiPcKvm.Wpf
             // 화면 갱신은 화면 담당 스레드에서 해야 한다.
             Dispatcher.Invoke(() =>
             {
+                // 상대가 내 코드를 맞혔으면 나도 상대를 신뢰 기기로 저장한다.
+                // (DB 는 화면 담당 스레드에서만 쓰기로 했으므로 여기 안에서 부른다)
+                if (result == PairOk && _peerItem != null)
+                    SaveTrustedDevice(_peerItem);
+
                 ShowHint(result switch
                 {
                     PairOk => $"{_peerItem?.Name} 이(가) 이 PC 에 연결했습니다.",
@@ -481,7 +655,17 @@ namespace MultiPcKvm.Wpf
                 {
                     DeviceItem d = _devices[i];
 
-                    if (!d.IsConnected && d.LastSeen < limit)
+                    if (d.IsConnected || d.LastSeen >= limit)
+                        continue;
+
+                    // 저장된 기기는 지우지 않고 "오프라인" 으로만 바꾼다.
+                    // 다음에 켜지면 검색에 잡혀서 다시 온라인이 된다.
+                    if (d.IsSaved)
+                    {
+                        d.IsOnline = false;
+                        d.StatusText = "오프라인 · 마지막 IP " + d.IpAddress;
+                    }
+                    else
                         _devices.RemoveAt(i);
                 }
             }
@@ -513,8 +697,13 @@ namespace MultiPcKvm.Wpf
 
                 if (isPeer && beingControlled)
                     d.StatusText = d.IpAddress + " · 이 기기가 내 PC 를 조종 중";
-                else if (!d.IsConnected)
-                    d.StatusText = d.IpAddress;
+                else if (!d.IsConnected && d.IsOnline)
+                    d.StatusText = d.IsSaved
+                        ? d.IpAddress + " · 저장된 기기"
+                        : d.IpAddress;
+
+                // 꺼진 기기(IsOnline = false)의 글자는 여기서 건드리지 않는다.
+                // 켤 때 넣어둔 "마지막 연결 9/28 14:03" 같은 정보가 지워지지 않게 하려는 것이다.
             }
 
             // 잠깐 보여줘야 할 안내가 있으면 그게 사라질 때까지 덮어쓰지 않는다.
@@ -821,6 +1010,9 @@ namespace MultiPcKvm.Wpf
                 // 통과한 코드를 기억해둔다. 중간에 줄이 끊기면
                 // 사용자에게 다시 묻지 않고 이 코드로 조용히 다시 붙는다.
                 _lastCode = code;
+
+                // 신뢰 기기로 저장한다. 다음에 켜면 목록에 미리 떠 있다. (C 또는 U)
+                SaveTrustedDevice(item);
 
                 _session = new KvmSession(
                     new WindowsInputCapture(),

@@ -39,6 +39,10 @@
             <Setter Property="Foreground" Value="#9098A5" />
         </Style>
 
+        <!-- true / false 를 보임 / 숨김 으로 바꿔준다.
+             [삭제] 버튼을 저장된 기기에서만 보여줄 때 쓴다. -->
+        <BooleanToVisibilityConverter x:Key="BoolToVis" />
+
     </Window.Resources>
 
 
@@ -123,15 +127,25 @@
                                         <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
 
-                                    <!-- 연결 표시등 -->
+                                    <!-- 연결 표시등
+                                         회색 = 꺼져 있음(저장된 기기)
+                                         파랑 = 켜져 있음(검색됨)
+                                         초록 = 내가 조종 중
+
+                                         트리거는 아래에 있는 것이 이긴다.
+                                         그래서 가장 중요한 "조종 중" 을 맨 아래에 둔다. -->
                                     <Ellipse Grid.Column="0" Width="8" Height="8"
                                              VerticalAlignment="Center" Margin="0,0,10,0">
                                         <Ellipse.Style>
                                             <Style TargetType="Ellipse">
                                                 <Setter Property="Fill" Value="#C9CDD4" />
                                                 <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsOnline}" Value="True">
+                                                        <Setter Property="Fill" Value="#60A5FA" />
+                                                    </DataTrigger>
                                                     <DataTrigger Binding="{Binding IsConnected}" Value="True">
                                                         <Setter Property="Fill" Value="#22C55E" />
                                                     </DataTrigger>
@@ -147,7 +161,19 @@
                                                    Style="{StaticResource Dim}" Margin="0,2,0,0" />
                                     </StackPanel>
 
+                                    <!-- 저장된 기기 삭제. 저장된 기기에만 보인다. -->
                                     <Button Grid.Column="2"
+                                            Content="삭제"
+                                            ToolTip="저장된 기기 목록에서 삭제합니다"
+                                            Visibility="{Binding IsSaved, Converter={StaticResource BoolToVis}}"
+                                            Tag="{Binding}"
+                                            Click="DeleteDevice_Click"
+                                            Padding="8,5" Margin="0,0,6,0"
+                                            Background="Transparent" BorderBrush="#E3E5E9"
+                                            Foreground="#9098A5" FontSize="11"
+                                            VerticalAlignment="Center" />
+
+                                    <Button Grid.Column="3"
                                             Content="{Binding ActionText}"
                                             IsEnabled="{Binding CanAct}"
                                             Tag="{Binding}"
