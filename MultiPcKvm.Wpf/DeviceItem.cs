@@ -54,23 +54,25 @@ namespace MultiPcKvm.Wpf
             }
         }
 
-        // 지금 이 기기가 내 PC 를 조종하고 있는가.
+        // 버튼을 잠갔는가.
         //
-        // 그럴 때 내가 반대로 연결을 걸면 서로 조종하는 상태가 되어
-        // 양쪽 다 입력이 먹통이 된다. 그래서 버튼을 막는다.
-        private bool _isControllingMe;
-        public bool IsControllingMe
+        // 누군가 내 PC 를 조종하는 동안에는 목록의 모든 버튼을 잠근다.
+        // 한 방향만 허용하기 때문이다.
+        //   · 조종 중인 상대에게 반대로 연결 → 서로 조종 (뺐음)
+        //   · 다른 기기에 연결 → 지금 줄을 정리하면서 조종 중인 상대가 끊김
+        private bool _isLocked;
+        public bool IsLocked
         {
-            get => _isControllingMe;
+            get => _isLocked;
             set
             {
-                if (Set(ref _isControllingMe, value))
+                if (Set(ref _isLocked, value))
                     OnPropertyChanged(nameof(CanAct));
             }
         }
 
         // 버튼을 누를 수 있는가
-        public bool CanAct => !IsControllingMe;
+        public bool CanAct => !IsLocked;
 
         // 버튼에 표시될 글자
         public string ActionText => IsConnected ? "연결 끊기" : "연결";

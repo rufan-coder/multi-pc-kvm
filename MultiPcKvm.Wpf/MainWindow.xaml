@@ -169,14 +169,8 @@
         <Border Grid.Row="3" Style="{StaticResource Card}" Margin="0,8,0,0">
             <StackPanel>
 
-                <CheckBox x:Name="AllowMutualBox"
-                          Content="서로 조종 허용 (실험적)"
-                          FontSize="12" />
-                <TextBlock Style="{StaticResource Dim}" Margin="20,3,0,0"
-                           TextWrapping="Wrap"
-                           Text="두 PC 가 동시에 상대 쪽으로 넘어가면 양쪽 다 자기 키보드·마우스를 못 쓰게 됩니다. 각자 반대쪽 끝으로 커서를 밀면 돌아옵니다." />
-
-                <Separator Margin="0,10,0,8" />
+                <!-- 서로 조종 체크박스는 뺐다.
+                     한쪽이 조종하는 동안 반대쪽은 연결할 수 없다. (한 방향만) -->
 
                 <TextBlock x:Name="HintText" TextWrapping="Wrap"
                            Style="{StaticResource Dim}"

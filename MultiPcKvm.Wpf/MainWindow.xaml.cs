@@ -74,7 +74,7 @@ namespace MultiPcKvm.Wpf
         // TaskCompletionSource = "나중에 채워질 결과 상자".
         //   답이 올 때까지 기다리다가, 네트워크 스레드에서 답이 도착하면
         //   그때 결과를 넣어준다. 기다리던 쪽이 깨어난다.
-        private TaskCompletionSource<bool>? _pairWaiter;
+        private TaskCompletionSource<int>? _pairWaiter;
 
         // 안내 문구를 잠깐 붙잡아두는 시각.
         // 오류 메시지가 0.3초마다 덮어써져 사라지는 걸 막는다.
@@ -270,10 +270,12 @@ namespace MultiPcKvm.Wpf
             // KvmSession 은 코드를 모른다. 코드는 창이 들고 있다.
             // 그리고 아래 "조종 중이면 나가기" 보다 먼저 와야 하는 이유가 둘 있다.
             //   · 재연결: 조종 중에 줄이 끊겨 다시 붙을 때 답을 받아야 한다.
-            //   · 서로 조종: 내가 조종 중인 상대가 나에게도 코드를 물어본다.
+            //   · 거절:   내가 조종 중인데 상대가 나에게 코드를 보내오면
+            //            "안 된다" 고 답해줘야 한다. (한 방향만 허용)
+            //            답을 안 하면 상대는 3초 동안 멍하니 기다린다.
             if (message.Type == MessageType.PairResult)
             {
-                _pairWaiter?.TrySetResult(message.Value1 == 1);
+                _pairWaiter?.TrySetResult(message.Value1);
                 return;
             }
 
@@ -302,8 +304,9 @@ namespace MultiPcKvm.Wpf
                 //   그동안 다음 메시지를 못 받게 된다. 맡기기만 하고 바로 돌아간다.
                 Dispatcher.InvokeAsync(() =>
                 {
-                    // 서로 조종 중이었다면 나도 같이 멈춘다.
-                    // 한쪽에서 끊었는데 반대 방향은 살아 있으면 끊은 게 아니다.
+                    // 한 방향만 허용하므로 보통은 여기서 내가 조종 중일 일이 없다.
+                    // 그래도 양쪽이 거의 같은 순간에 [연결] 을 눌러서
+                    // 둘 다 조종 중이 되는 틈이 있을 수 있다. 그때는 같이 멈춘다.
                     //
                     // notifyPeer: false — 상대는 이미 끊었으니 다시 알릴 필요 없다.
                     //                    알리면 서로 "끊어" 를 주고받으며 핑퐁이 된다.
@@ -349,25 +352,51 @@ namespace MultiPcKvm.Wpf
         // 코드가 맞는지 확인하고 답한다.
         private void HandlePairRequest(int code)
         {
-            bool ok = code == _myCode;
+            int result;
 
-            _ = SendPairResultAsync(ok);
+            // ── 한 방향만 허용한다 ──
+            //
+            // 내가 이미 조종 중이거나, 지금 막 상대에게 연결을 거는 중이면 거절한다.
+            // 코드가 맞아도 거절한다.
+            //
+            // 두 번째 경우(거는 중)는 양쪽이 거의 같은 순간에 [연결] 을 누른 상황이다.
+            // 둘 다 거절당하니 한쪽이 다시 누르면 된다.
+            // 둘 다 받아주면 서로 조종하는 상태가 되고, 그건 빼기로 했다.
+            if (_session != null || _pairWaiter != null)
+                result = PairBusy;
+            else if (code == _myCode)
+                result = PairOk;
+            else
+                result = PairWrongCode;
 
-            // 코드가 맞았으면 "상대가 나에게 붙어 있다" 고 기억해둔다.
-            // 이걸 알아야 내가 반대로 걸어서 줄을 끊는 일을 막을 수 있다.
-            if (ok)
+            _ = SendPairResultAsync(result);
+
+            // 승인했으면 "상대가 나에게 붙어 있다" 고 기억해둔다.
+            // 이게 켜져 있는 동안 내 [연결] 버튼은 잠긴다.
+            if (result == PairOk)
                 _incomingPaired = true;
 
             // 화면 갱신은 화면 담당 스레드에서 해야 한다.
             Dispatcher.Invoke(() =>
             {
-                ShowHint(ok
-                    ? $"{_peerItem?.Name} 이(가) 이 PC 에 연결했습니다."
-                    : "잘못된 코드로 연결 시도가 있었습니다.");
+                ShowHint(result switch
+                {
+                    PairOk => $"{_peerItem?.Name} 이(가) 이 PC 에 연결했습니다.",
+                    PairBusy => $"{_peerItem?.Name} 이(가) 연결하려 했지만, 이 PC 가 조종 중이라 거절했습니다.",
+                    _ => "잘못된 코드로 연결 시도가 있었습니다."
+                });
             });
         }
 
-        private async Task SendPairResultAsync(bool approved)
+        // PairResult 의 Value1 에 담는 값. (MessageType.cs 설명 참고)
+        private const int PairWrongCode = 0;
+        private const int PairOk = 1;
+        private const int PairBusy = 2;
+
+        // 답이 안 왔을 때. 네트워크로 오가는 값은 아니다.
+        private const int PairNoAnswer = -1;
+
+        private async Task SendPairResultAsync(int result)
         {
             try
             {
@@ -377,7 +406,7 @@ namespace MultiPcKvm.Wpf
                     await _peer.SendAsync(new InputMessage
                     {
                         Type = MessageType.PairResult,
-                        Value1 = approved ? 1 : 0
+                        Value1 = result
                     });
                 }
             }
@@ -459,28 +488,14 @@ namespace MultiPcKvm.Wpf
                 _incomingPaired = false;
 
             // 3) 상대가 나를 조종 중인지 확인한다.
-            //
-            //    두 가지로 판단한다.
-            //      · 코드까지 통과해서 상대가 붙어 있다  (_incomingPaired)
-            //      · 최근 2초 안에 진짜 입력을 받았다
-            //
-            //    _incomingPaired 를 같이 보는 이유:
-            //      입력만으로 판단하면, 붙기는 했는데 아직 마우스를 안 넘긴
-            //      2~3초 동안은 버튼이 열려 있다. 그 사이에 누르면 줄이 끊긴다.
-            bool beingControlled =
-                _session == null &&
-                (_incomingPaired ||
-                 (DateTime.Now - _lastInputAt).TotalSeconds < 2);
-
-            // 서로 조종을 허용했으면 버튼을 막지 않는다.
-            bool blockAction =
-                beingControlled && AllowMutualBox.IsChecked != true;
+            bool beingControlled = IsBeingControlled();
 
             foreach (DeviceItem d in _devices)
             {
                 bool isPeer = _peerItem != null && d.DeviceId == _peerItem.DeviceId;
 
-                d.IsControllingMe = isPeer && blockAction;
+                // 조종당하는 동안에는 모든 버튼을 잠근다. (한 방향만)
+                d.IsLocked = beingControlled;
 
                 if (isPeer && beingControlled)
                     d.StatusText = d.IpAddress + " · 이 기기가 내 PC 를 조종 중";
@@ -492,10 +507,8 @@ namespace MultiPcKvm.Wpf
             // 안 그러면 0.3초마다 지워져서 오류 메시지를 볼 수가 없다.
             if (DateTime.Now >= _hintHoldUntil)
             {
-                HintText.Text = beingControlled && !blockAction
-                    ? "상대가 이 PC 를 조종하고 있습니다. 서로 조종이 켜져 있어 나도 연결할 수 있습니다."
-                    : beingControlled
-                        ? "상대가 이 PC 를 조종하고 있습니다. 조종을 멈추면 다시 연결할 수 있습니다."
+                HintText.Text = beingControlled
+                        ? "상대가 이 PC 를 조종하고 있습니다. 상대가 연결을 끊으면 이 PC 에서도 연결할 수 있습니다."
                         : _session != null
                             ? "마우스를 화면 오른쪽 끝까지 밀면 상대 PC 로 넘어갑니다. " +
                               "돌아오려면 상대 화면의 왼쪽 끝까지 미세요."
@@ -600,6 +613,20 @@ namespace MultiPcKvm.Wpf
         private int _rediscoverCount;
         private int _screenInfoCount;
 
+        // 상대가 지금 내 PC 를 조종 중인가.
+        //
+        // 두 가지로 판단한다.
+        //   · 코드까지 통과해서 상대가 붙어 있다  (_incomingPaired)
+        //   · 최근 2초 안에 진짜 입력을 받았다
+        //
+        // _incomingPaired 를 같이 보는 이유:
+        //   입력만으로 판단하면, 붙기는 했는데 아직 마우스를 안 넘긴
+        //   2~3초 동안은 버튼이 열려 있다. 그 사이에 누르면 줄이 끊긴다.
+        private bool IsBeingControlled() =>
+            _session == null &&
+            (_incomingPaired ||
+             (DateTime.Now - _lastInputAt).TotalSeconds < 2);
+
 
         // ── 연결 / 연결 끊기 ──────────────────────────────────
 
@@ -618,6 +645,16 @@ namespace MultiPcKvm.Wpf
             if (_reconnecting)
             {
                 ShowHint("다시 잇는 중입니다. 잠시만 기다려 주세요.", 3);
+                return;
+            }
+
+            // 누가 나를 조종 중이면 연결하지 않는다. (한 방향만)
+            //
+            // 버튼은 이미 잠겨 있지만, 잠기기 직전(0.3초 틈)에 눌렸을 수 있어서
+            // 여기서 한 번 더 막는다.
+            if (IsBeingControlled())
+            {
+                ShowHint("상대가 이 PC 를 조종하고 있어 연결할 수 없습니다.", 4);
                 return;
             }
 
@@ -672,7 +709,9 @@ namespace MultiPcKvm.Wpf
                 //
                 // TCP 한 줄에는 방향이 없다. 누가 걸었든 양쪽 다 보낼 수 있다.
                 // 그러니 있는 줄을 그대로 쓰면 된다.
-                // 덤으로 이러면 서로 조종도 줄 하나로 그냥 된다.
+                //
+                // ※ 지금은 김기령님 TcpTransport 도 "이미 연결돼 있으면 안 끊음" 으로
+                //    바뀌어서 이 검사가 없어도 줄이 죽지 않는다. 이중 안전장치로 둔다.
                 if (!_peer.IsTcpConnected)
                 {
                     bool ok = await _peer.ConnectAsync();
@@ -691,21 +730,41 @@ namespace MultiPcKvm.Wpf
                 // ── 2) 코드를 보내고 승인을 기다린다 ──
                 item.StatusText = "코드 확인 중...";
 
-                bool approved = await RequestPairAsync(code);
+                int result = await RequestPairAsync(code);
 
-                if (!approved)
+                if (result != PairOk)
                 {
-                    // 연결만 끊는다. 듣기는 유지해서 상대가 걸어올 수 있게 둔다.
+                    // 거절 이유마다 안내를 다르게 한다.
+                    // 전부 "코드가 틀렸다" 로 보여주면 진짜 이유를 못 찾는다.
+                    (string status, string hint) = result switch
+                    {
+                        PairBusy => (
+                            "지금 연결할 수 없음",
+                            $"{item.Name} 이(가) 지금 다른 쪽을 조종하고 있어서 연결할 수 없습니다. " +
+                            "상대가 연결을 끊은 뒤 다시 시도하세요."),
+
+                        PairNoAnswer => (
+                            "응답 없음",
+                            "상대 PC 가 응답하지 않습니다. 상대 프로그램이 켜져 있는지 확인하세요."),
+
+                        _ => (
+                            "코드가 맞지 않음",
+                            "코드가 맞지 않습니다. 상대 PC 화면에 표시된 4자리 숫자를 확인하세요.")
+                    };
+
+                    // 코드가 틀렸거나 응답이 없을 때만 줄을 끊는다.
                     //
-                    // 단, 상대가 나에게 걸어온 줄이면 끊으면 안 된다.
+                    // "지금 안 됨(Busy)" 일 때 끊으면 안 되는 이유:
+                    //   상대도 막 나에게 연결을 거는 중일 수 있다.
+                    //   그 줄을 끊으면 상대 쪽 시도까지 같이 망가진다.
+                    //
+                    // 상대가 나에게 걸어온 줄(_incomingPaired)도 끊으면 안 된다.
                     // 그건 상대가 쓰고 있는 줄이다.
-                    if (!_incomingPaired)
+                    if (result != PairBusy && !_incomingPaired)
                         _peer.Disconnect();
 
-                    item.StatusText = item.IpAddress + " · 코드가 맞지 않음";
-                    ShowHint(
-                        "코드가 맞지 않습니다. 상대 PC 화면에 표시된 " +
-                        "4자리 숫자를 확인하세요.", 8);
+                    item.StatusText = item.IpAddress + " · " + status;
+                    ShowHint(hint, 8);
                     return;
                 }
 
@@ -784,15 +843,25 @@ namespace MultiPcKvm.Wpf
 
                 // 줄만 이어서는 안 된다. 상대는 코드로 확인한 뒤에야
                 // 나를 "조종 중인 상대" 로 인정한다.
-                if (!await RequestPairAsync(_lastCode))
+                int result = await RequestPairAsync(_lastCode);
+
+                // 답이 없으면 포기하지 않는다. 2초 뒤 Tick 이 다시 부른다.
+                // (예전에는 이것도 "코드가 바뀌었다" 로 처리해서
+                //  잠깐 늦게 답했을 뿐인데 조종이 끊겼다)
+                if (result == PairNoAnswer)
+                    return;
+
+                if (result != PairOk)
                 {
-                    // 상대가 프로그램을 다시 켰으면 코드가 새로 뽑힌다.
-                    // 그러면 자동으로는 못 붙는다. 사용자에게 넘긴다.
+                    // 자동으로는 더 붙을 수 없다. 조종을 멈추고 사용자에게 넘긴다.
                     Disconnect();
 
-                    ShowHint(
-                        "상대 PC 의 연결 코드가 바뀌었습니다. " +
-                        "[연결] 을 다시 눌러 새 코드를 입력하세요.", 10);
+                    ShowHint(result == PairBusy
+                        // 그사이 상대가 이 PC 를 반대로 조종하기 시작했다.
+                        ? "상대 PC 가 지금 다른 쪽을 조종하고 있어 다시 연결하지 못했습니다."
+                        // 상대가 프로그램을 다시 켜면 코드가 새로 뽑힌다.
+                        : "상대 PC 의 연결 코드가 바뀌었습니다. " +
+                          "[연결] 을 다시 눌러 새 코드를 입력하세요.", 10);
                     return;
                 }
 
@@ -814,12 +883,14 @@ namespace MultiPcKvm.Wpf
         }
 
         // 코드를 보내고 답을 기다린다.
-        private async Task<bool> RequestPairAsync(int code)
+        //
+        // 돌려주는 값: PairOk / PairWrongCode / PairBusy / PairNoAnswer
+        private async Task<int> RequestPairAsync(int code)
         {
             if (_peer == null)
-                return false;
+                return PairNoAnswer;
 
-            _pairWaiter = new TaskCompletionSource<bool>();
+            _pairWaiter = new TaskCompletionSource<int>();
 
             try
             {
@@ -833,24 +904,24 @@ namespace MultiPcKvm.Wpf
             catch
             {
                 _pairWaiter = null;
-                return false;
+                return PairNoAnswer;
             }
 
-            // 3초 안에 답이 안 오면 실패로 본다.
+            // 3초 안에 답이 안 오면 "답 없음" 으로 본다.
             //
             // Task.WhenAny = "둘 중 먼저 끝나는 쪽을 기다린다".
-            //   답이 먼저 오면 승인/거부, 시간이 먼저 지나면 시간 초과.
+            //   답이 먼저 오면 그 답, 시간이 먼저 지나면 시간 초과.
             Task finished = await Task.WhenAny(
                 _pairWaiter.Task,
                 Task.Delay(3000));
 
-            bool approved =
-                finished == _pairWaiter.Task &&
-                _pairWaiter.Task.Result;
+            int result = finished == _pairWaiter.Task
+                ? _pairWaiter.Task.Result
+                : PairNoAnswer;
 
             _pairWaiter = null;
 
-            return approved;
+            return result;
         }
 
 
@@ -877,8 +948,9 @@ namespace MultiPcKvm.Wpf
             {
                 _ = SendUnpairAsync();
 
-                // 서로 조종 중이었다면 상대도 이 신호를 받고 멈춘다.
-                // 그러니 "상대가 나를 조종 중" 표시도 지금 지운다.
+                // 한 방향이라 보통은 이미 false 다.
+                // 양쪽이 거의 동시에 연결돼서 둘 다 조종 중이 된 틈이 있었다면,
+                // 상대도 이 신호를 받고 멈추므로 여기서 같이 정리한다.
                 // 안 지우면 내 [연결] 버튼이 잠긴 채로 남는다.
                 _incomingPaired = false;
             }
