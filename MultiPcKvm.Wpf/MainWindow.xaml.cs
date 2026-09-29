@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Threading;
@@ -134,6 +135,8 @@ namespace MultiPcKvm.Wpf
             // 순서가 중요한 이유:
             //   검색이 먼저 돌면 같은 기기가 "새로 찾은 기기" 로 먼저 들어가고,
             //   그다음 저장된 기기가 또 들어가서 두 줄이 된다.
+            DiagLog.Start();
+
             OpenStore();
 
             try
@@ -158,6 +161,8 @@ namespace MultiPcKvm.Wpf
                 // 이것도 네트워크 스레드에서 오므로 화면 담당 스레드로 넘긴다.
                 _discovery.ErrorOccurred += (where, ex) =>
                 {
+                    DiagLog.Write($"검색 오류 | {where} | {ex.GetType().Name}: {ex.Message}");
+
                     Dispatcher.InvokeAsync(() =>
                         ShowHint($"{where}: {ex.Message}", 8));
                 };
@@ -165,6 +170,8 @@ namespace MultiPcKvm.Wpf
                 // StartAsync 는 실패하면 예외를 던진다. (아래 catch 로 온다)
                 // 흔한 원인: 45001 포트를 다른 프로그램이 쓰는 중
                 await _discovery.StartAsync(Constants.InputPort);
+
+                DiagLog.Write($"검색 시작 | 내 ID {_discovery.DeviceId}");
 
                 // 이 PC 의 고정 ID 를 파일에 저장하지 못했으면 알려준다.
                 // 동작은 하지만, 다음에 켤 때 ID 가 바뀌어서
@@ -174,6 +181,7 @@ namespace MultiPcKvm.Wpf
             }
             catch (Exception ex)
             {
+                DiagLog.Write($"검색 시작 실패 | {ex.GetType().Name}: {ex.Message}");
                 ShowHint("기기 검색을 시작하지 못했습니다: " + ex.Message, 10);
             }
         }
@@ -212,12 +220,37 @@ namespace MultiPcKvm.Wpf
                 // 새 ID 로 갈아끼운다.
                 // 새 항목을 만드는 게 아니라 같은 항목을 고치는 것이라,
                 // 이 항목을 붙잡고 있는 연결(_peerItem, _connectedItem)도 그대로 유지된다.
+                bool wasOffline = !found.IsOnline;
+                string oldIp = found.IpAddress;
+
                 found.DeviceId = pc.DeviceId;
                 found.Name = pc.ComputerName;
                 found.IpAddress = pc.IpAddress;
                 found.TcpPort = pc.TcpPort;
                 found.LastSeen = DateTime.Now;
                 found.IsOnline = true;
+
+                DiagLog.Write($"대답 받음 | {pc.ComputerName} {pc.IpAddress} {pc.DeviceId}" +
+                              (wasOffline ? " | 오프라인 → 온라인" : "") +
+                              (oldIp != pc.IpAddress ? $" | IP 바뀜 {oldIp} → {pc.IpAddress}" : ""));
+
+                // ★ 상대 IP 가 바뀌었는데, 연결 준비(대기 상태)가 옛 IP 로 되어 있으면 새로 만든다.
+                //
+                // 대기 상태(PeerConnection)는 만들 때의 IP 를 계속 쓴다.
+                // 그대로 두면 [연결] 은 옛 IP 로 붙으려다 실패하고,
+                // 조종당하는 쪽은 옛 IP 에서 온 마우스 이동만 받고 새 IP 에서 온 건 버린다.
+                // (와이파이 ↔ 핫스팟처럼 네트워크를 바꾸면 IP 가 바뀐다)
+                //
+                // 지금 줄이 이어져 있으면 건드리지 않는다. 쓰고 있는 연결을 끊게 되기 때문이다.
+                if (_peer != null &&
+                    found == _peerItem &&
+                    _peer.IpAddress != found.IpAddress &&
+                    _session == null &&
+                    !_peer.IsTcpConnected)
+                {
+                    DiagLog.Write($"대기 상태 다시 만듦 | {_peer.IpAddress} → {found.IpAddress}");
+                    TearDownPeer();
+                }
 
                 // 저장된 기기인데 이름·IP 가 바뀌었으면 DB 도 고친다. (U)
                 // 매번 쓰지 않고 바뀌었을 때만 쓴다. 검색 대답은 3초마다 오기 때문이다.
@@ -244,6 +277,8 @@ namespace MultiPcKvm.Wpf
 
             _devices.Add(item);
 
+            DiagLog.Write($"새 기기 | {pc.ComputerName} {pc.IpAddress} {pc.DeviceId}");
+
             // 첫 기기를 찾았으면 대기 상태로 들어간다.
             // 이래야 상대가 연결해 왔을 때 받아줄 수 있다.
             EnsureStandby(item);
@@ -269,8 +304,13 @@ namespace MultiPcKvm.Wpf
                 db.EnsureCreated();
                 _store = new DeviceRepository(db);
 
-                foreach (TrustedDevice saved in _store.GetAll())
+                List<TrustedDevice> savedList = _store.GetAll();
+                DiagLog.Write($"저장된 기기 {savedList.Count}대 불러옴");
+
+                foreach (TrustedDevice saved in savedList)
                 {
+                    DiagLog.Write($"  저장됨 | {saved.DeviceName} {saved.LastIp} {saved.DeviceId} 신뢰={(saved.IsTrusted ? 1 : 0)}");
+
                     // 신뢰가 취소된 기기(is_trusted = 0)는 띄우지 않는다.
                     if (!saved.IsTrusted)
                         continue;
@@ -456,6 +496,8 @@ namespace MultiPcKvm.Wpf
 
             if (message.Type == MessageType.Unpair)
             {
+                DiagLog.Write("상대가 연결을 끊음 (Unpair 받음)");
+
                 // 상대가 "이제 그만 조종할게" 라고 알려왔다.
                 //
                 // 이걸 안 지우면 상대가 끊은 뒤에도 "조종당하는 중" 으로 남아서
@@ -539,6 +581,8 @@ namespace MultiPcKvm.Wpf
                 result = PairWrongCode;
 
             _ = SendPairResultAsync(result);
+
+            DiagLog.Write($"코드 요청 받음 | 결과 {result} (1 승인, 0 코드 틀림, 2 지금 안 됨)");
 
             // 승인했으면 "상대가 나에게 붙어 있다" 고 기억해둔다.
             // 이게 켜져 있는 동안 내 [연결] 버튼은 잠긴다.
@@ -662,11 +706,17 @@ namespace MultiPcKvm.Wpf
                     // 다음에 켜지면 검색에 잡혀서 다시 온라인이 된다.
                     if (d.IsSaved)
                     {
+                        if (d.IsOnline)
+                            DiagLog.Write($"오프라인 처리 | {d.Name} {d.IpAddress} | 12초 넘게 대답 없음");
+
                         d.IsOnline = false;
                         d.StatusText = "오프라인 · 마지막 IP " + d.IpAddress;
                     }
                     else
+                    {
+                        DiagLog.Write($"목록에서 뺌 | {d.Name} {d.IpAddress} | 12초 넘게 대답 없음");
                         _devices.RemoveAt(i);
+                    }
                 }
             }
 
@@ -692,8 +742,13 @@ namespace MultiPcKvm.Wpf
             {
                 bool isPeer = _peerItem != null && d.DeviceId == _peerItem.DeviceId;
 
-                // 조종당하는 동안에는 모든 버튼을 잠근다. (한 방향만)
-                d.IsLocked = beingControlled;
+                // 버튼을 잠그는 경우 두 가지
+                //   · 조종당하는 동안 → 모든 버튼 (한 방향만)
+                //   · 꺼져 있는 기기(회색) → 그 줄의 [연결] 버튼
+                //     마지막으로 저장된 IP 로 붙으려다 실패하기 때문이다.
+                //     네트워크를 바꾸면 IP 가 달라져 있다.
+                //     검색에 다시 잡히면 새 IP 로 바뀌고 버튼도 풀린다.
+                d.IsLocked = beingControlled || (!d.IsOnline && !d.IsConnected);
 
                 if (isPeer && beingControlled)
                     d.StatusText = d.IpAddress + " · 이 기기가 내 PC 를 조종 중";
@@ -810,11 +865,23 @@ namespace MultiPcKvm.Wpf
                 // 이전 검색이 아직 돌고 있을 때도 새로 시작하지 않는다.
                 // 시험해보니 환경에 따라 한 번에 3초 넘게 걸리기도 했다.
                 // 3초마다 무조건 새로 부르면 안 끝난 검색 위에 계속 쌓인다.
+                //
+                // ★ 단, 10초가 넘도록 안 끝나면 기다리지 않고 새로 시작한다.
+                //   예전에는 시간 제한이 없어서, 검색 한 번이 어떤 이유로 끝나지 않으면
+                //   그 뒤로 검색이 영영 멈췄다. 그러면 먼저 켠 PC 가
+                //   나중에 켠 PC 를 끝까지 못 찾아서 회색으로 남는다.
+                bool stuck = _discoverTask != null &&
+                             !_discoverTask.IsCompleted &&
+                             _discoverWatch.Elapsed.TotalSeconds > 10;
+
+                if (stuck)
+                    DiagLog.Write($"검색 #{_discoverRound} 이 {_discoverWatch.Elapsed.TotalSeconds:F0}초째 안 끝남 → 기다리지 않고 새로 시작");
+
                 if (!linkBusy &&
                     _discovery != null &&
-                    (_discoverTask == null || _discoverTask.IsCompleted))
+                    (_discoverTask == null || _discoverTask.IsCompleted || stuck))
                 {
-                    _discoverTask = _discovery.DiscoverAsync();
+                    StartDiscoverRound();
                 }
             }
 
@@ -839,6 +906,37 @@ namespace MultiPcKvm.Wpf
 
         // 지금 돌고 있는 검색. 끝나기 전에는 다음 검색을 시작하지 않는다.
         private Task? _discoverTask;
+
+        // 검색 한 번이 얼마나 걸리는지 재려고 쓴다. (몇 번째 검색인지도)
+        private readonly Stopwatch _discoverWatch = new Stopwatch();
+        private int _discoverRound;
+
+        // 검색을 한 번 보내고, 끝나면 걸린 시간을 기록한다.
+        private void StartDiscoverRound()
+        {
+            if (_discovery == null)
+                return;
+
+            int round = ++_discoverRound;
+            _discoverWatch.Restart();
+
+            Task task = _discovery.DiscoverAsync();
+            _discoverTask = task;
+
+            // 끝났을 때 기록한다. (화면 스레드를 붙잡지 않으려고 ContinueWith)
+            // 10번에 한 번, 또는 3초 넘게 걸렸거나 실패했을 때만 적는다.
+            // 3초마다 전부 적으면 기록이 너무 길어져서 정작 중요한 줄을 못 찾는다.
+            var watch = Stopwatch.StartNew();
+            task.ContinueWith(t =>
+            {
+                double ms = watch.Elapsed.TotalMilliseconds;
+
+                if (t.IsFaulted)
+                    DiagLog.Write($"검색 #{round} 실패 | {ms:F0}ms | {t.Exception?.GetBaseException().Message}");
+                else if (ms > 3000 || round % 10 == 1)
+                    DiagLog.Write($"검색 #{round} 끝 | {ms:F0}ms");
+            });
+        }
 
         // 상대가 지금 내 PC 를 조종 중인가.
         //
@@ -882,6 +980,15 @@ namespace MultiPcKvm.Wpf
             if (_reconnecting)
             {
                 ShowHint("다시 잇는 중입니다. 잠시만 기다려 주세요.", 3);
+                return;
+            }
+
+            // 꺼져 있는 기기(회색)는 연결하지 않는다.
+            // 버튼은 잠겨 있지만, 잠기기 직전(0.3초 틈)에 눌렸을 수 있어서 한 번 더 막는다.
+            if (!item.IsOnline)
+            {
+                ShowHint($"{item.Name} 이(가) 아직 검색되지 않았습니다. " +
+                         "상대 프로그램이 켜져 있고 같은 네트워크인지 확인하세요.", 5);
                 return;
             }
 
@@ -951,7 +1058,11 @@ namespace MultiPcKvm.Wpf
                 //    바뀌어서 이 검사가 없어도 줄이 죽지 않는다. 이중 안전장치로 둔다.
                 if (!_peer.IsTcpConnected)
                 {
+                    DiagLog.Write($"연결 시도 | {item.Name} {_peer.IpAddress}:{item.TcpPort}");
+
                     bool ok = await _peer.ConnectAsync();
+
+                    DiagLog.Write($"연결 결과 | {(ok ? "성공" : "실패")}");
 
                     if (!ok)
                     {
@@ -968,6 +1079,8 @@ namespace MultiPcKvm.Wpf
                 item.StatusText = "코드 확인 중...";
 
                 int result = await RequestPairAsync(code);
+
+                DiagLog.Write($"코드 확인 결과 | {result} (1 승인, 0 코드 틀림, 2 지금 안 됨, -1 응답 없음)");
 
                 if (result != PairOk)
                 {
@@ -1062,6 +1175,7 @@ namespace MultiPcKvm.Wpf
             try
             {
                 ShowHint("연결이 끊겼습니다. 다시 잇는 중...", 3);
+                DiagLog.Write($"줄 끊김 → 다시 잇기 시도 | {_peer?.IpAddress}");
 
                 // 조금씩 다르게 기다렸다 건다.
                 //
@@ -1111,6 +1225,7 @@ namespace MultiPcKvm.Wpf
                 _session?.Monitor.OnConnected();
 
                 ShowHint("다시 연결됐습니다.", 3);
+                DiagLog.Write("다시 잇기 성공");
             }
             catch (Exception ex)
             {
@@ -1172,6 +1287,9 @@ namespace MultiPcKvm.Wpf
         private void Disconnect(bool notifyPeer = true)
         {
             bool wasControlling = _session != null;
+
+            if (wasControlling)
+                DiagLog.Write($"조종 멈춤 | 상대에게 알림 {(notifyPeer ? "보냄" : "안 보냄(상대가 먼저 끊음)")}");
 
             // KvmSession.Stop() 이 삼키기를 풀고 눌린 키를 정리한다.
             _session?.Stop();
@@ -1262,5 +1380,90 @@ namespace MultiPcKvm.Wpf
 
         [DllImport("user32.dll")]
         private static extern int GetSystemMetrics(int nIndex);
+    }
+
+
+    // ─────────────────────────────────────────────────────────────
+    //  진단 기록 (원인 찾기용)
+    //
+    //  검색·연결에서 무슨 일이 있었는지 시간순으로 텍스트 파일에 남긴다.
+    //
+    //  왜 필요한가:
+    //    "같은 네트워크인데 오프라인", "가끔만 연결됨" 같은 문제는
+    //    화면만 봐서는 어디서 막혔는지 알 수 없다.
+    //    VS 출력 창에는 우리 코드의 기록이 안 남는다. (예외 이름만 찍힌다)
+    //
+    //  위치: 실행 파일 옆 (bin\Debug\net10.0-windows\kvm-log.txt)
+    //    bin 폴더는 git 에 안 올라가므로 저장소를 더럽히지 않는다.
+    //
+    //  크기: 1MB 가 넘으면 켤 때 kvm-log.old.txt 로 옮기고 새로 시작한다.
+    //
+    //  여러 스레드(화면, 네트워크)에서 동시에 불리므로 lock 으로 한 줄씩 쓴다.
+    //  기록 실패는 무시한다. 기록 때문에 프로그램이 멈추면 안 된다.
+    // ─────────────────────────────────────────────────────────────
+    internal static class DiagLog
+    {
+        public static readonly string FilePath =
+            Path.Combine(AppContext.BaseDirectory, "kvm-log.txt");
+
+        private static readonly object _lock = new object();
+
+        public static void Start()
+        {
+            try
+            {
+                lock (_lock)
+                {
+                    if (File.Exists(FilePath) && new FileInfo(FilePath).Length > 1_000_000)
+                    {
+                        string old = Path.Combine(AppContext.BaseDirectory, "kvm-log.old.txt");
+                        File.Copy(FilePath, old, overwrite: true);
+                        File.Delete(FilePath);
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            Write("");
+            Write("════════ 프로그램 시작 ════════");
+            Write($"PC 이름 {Environment.MachineName}");
+
+            // 이 PC 의 네트워크 주소들. (어느 망에 붙어 있었는지 나중에 확인하려고)
+            try
+            {
+                foreach (var nic in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (nic.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up)
+                        continue;
+
+                    foreach (var a in nic.GetIPProperties().UnicastAddresses)
+                    {
+                        if (a.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+                            Write($"내 주소 | {nic.Name} | {a.Address}/{a.PrefixLength}");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Write("내 주소 확인 실패 | " + ex.Message);
+            }
+        }
+
+        public static void Write(string text)
+        {
+            try
+            {
+                lock (_lock)
+                {
+                    File.AppendAllText(FilePath,
+                        $"{DateTime.Now:HH:mm:ss.fff}  {text}{Environment.NewLine}");
+                }
+            }
+            catch
+            {
+            }
+        }
     }
 }
