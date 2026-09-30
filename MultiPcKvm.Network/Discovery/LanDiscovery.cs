@@ -14,7 +14,9 @@ namespace MultiPcKvm.Network.Discovery
     //
     // 현재는 UDP 방식으로 구현한다.
     //   1) Broadcast (255.255.255.255)
-    //   2) 같은 망 IP 전부에 직접 전송 (Unicast Sweep)
+    //   2) 어댑터마다 그 망의 Broadcast (예: 192.168.0.255, 169.254.255.255)
+    //      → 랜선 직결(169.254.x.x)처럼 와이파이와 동시에 켜진 망 대응
+    //   3) 같은 망 IP 전부에 직접 전송 (Unicast Sweep)
     //      → 학교/회사 와이파이처럼 공유기가 Broadcast 를 막는 환경 대응
     //
     // 나중에 필요하면 이 부분을 mDNS 방식으로 교체할 수 있다.
@@ -161,7 +163,9 @@ namespace MultiPcKvm.Network.Discovery
         /// 검색 요청(DISCOVER)을 보낸다.
         ///
         /// 1) 255.255.255.255 Broadcast
-        /// 2) 켜져 있는 IPv4 어댑터마다, 같은 망의 IP 전부에 하나씩 직접 전송
+        /// 2) 켜져 있는 IPv4 어댑터마다 그 망의 Broadcast 주소로 전송
+        ///    (내 IP | ~마스크. 예: 192.168.0.255, 169.254.255.255)
+        /// 3) 켜져 있는 IPv4 어댑터마다, 같은 망의 IP 전부에 하나씩 직접 전송
         ///
         /// 받는 쪽은 보낸 사람 주소로 직접 RESPONSE 를 보내므로
         /// 어느 쪽으로 도착해도 검색된다.
@@ -214,55 +218,73 @@ namespace MultiPcKvm.Network.Discovery
 
 
             // -----------------------------------------------------
-            // 2) 같은 망 IP 전부에 직접 전송
+            // 어댑터 정보는 한 번만 읽어서 2), 3) 에 같이 쓴다.
             // -----------------------------------------------------
 
-            List<IPAddress> targets;
+            LocalNetworks networks;
 
             try
             {
-                targets = GetUnicastTargets();
+                networks = GetLocalNetworks();
             }
             catch (Exception ex)
             {
-                // 어댑터 정보를 못 읽으면 직접 전송만 건너뛴다.
+                // 어댑터 정보를 못 읽으면 2), 3) 만 건너뛴다.
                 Console.WriteLine(
                     $"네트워크 어댑터 조회 실패: {ex.Message}");
 
-                targets = new List<IPAddress>();
+                networks = new LocalNetworks();
             }
 
-            int sent = 0;
-            Exception? lastUnicastError = null;
+            Exception? lastSendError = null;
 
-            foreach (IPAddress target in targets)
-            {
-                try
-                {
-                    await client.SendAsync(
-                        data,
-                        data.Length,
-                        new IPEndPoint(
-                            target,
-                            Constants.DiscoveryPort));
 
-                    sent++;
-                }
-                catch (ObjectDisposedException)
-                {
-                    return;
-                }
-                catch (Exception ex)
-                {
-                    // 주소 하나 실패는 흔하다 (예: 경로 없음).
-                    // 하나씩 알리지 않고 마지막 오류만 기억한다.
-                    lastUnicastError = ex;
-                }
-            }
+            // -----------------------------------------------------
+            // 2) 어댑터마다 그 망의 Broadcast 주소로 전송
+            //
+            // 255.255.255.255 는 Windows 가 어댑터 하나(보통 우선순위가
+            // 높은 와이파이)로만 내보낸다. 그래서 랜선 직결(169.254.x.x)처럼
+            // 와이파이와 동시에 켜진 망에는 도착하지 않는다.
+            //
+            // 169.254.255.255 처럼 그 망의 주소로 보내면
+            // Windows 가 주소에 맞는 어댑터로 내보낸다.
+            // -----------------------------------------------------
+
+            List<IPAddress> subnetBroadcasts =
+                GetSubnetBroadcasts(networks);
+
+            int subnetSent =
+                await SendToAllAsync(
+                    client,
+                    data,
+                    subnetBroadcasts,
+                    ex => lastSendError = ex);
+
+            if (subnetSent < 0)
+                return;     // Stop() 도중
+
+
+            // -----------------------------------------------------
+            // 3) 같은 망 IP 전부에 직접 전송
+            // -----------------------------------------------------
+
+            List<IPAddress> targets =
+                GetUnicastTargets(networks);
+
+            int sent =
+                await SendToAllAsync(
+                    client,
+                    data,
+                    targets,
+                    ex => lastSendError = ex);
+
+            if (sent < 0)
+                return;     // Stop() 도중
 
             Console.WriteLine(
                 $"LAN PC 검색 요청 전송 " +
                 $"(Broadcast {(broadcastError == null ? "성공" : "실패")}, " +
+                $"망별 Broadcast {subnetSent}/{subnetBroadcasts.Count}, " +
                 $"직접 {sent}/{targets.Count})");
 
 
@@ -275,6 +297,7 @@ namespace MultiPcKvm.Network.Discovery
 
             bool anySent =
                 broadcastError == null ||
+                subnetSent > 0 ||
                 sent > 0;
 
             if (anySent)
@@ -289,7 +312,7 @@ namespace MultiPcKvm.Network.Discovery
 
                 RaiseError(
                     "LAN 검색 요청 전송 실패",
-                    lastUnicastError
+                    lastSendError
                     ?? broadcastError
                     ?? new InvalidOperationException(
                         "검색 요청을 보낼 네트워크가 없습니다."));
@@ -298,30 +321,73 @@ namespace MultiPcKvm.Network.Discovery
 
 
         // ---------------------------------------------------------
-        // 직접 전송할 IP 목록 계산
+        // 주소 목록에 하나씩 전송
+        //
+        // 반환: 보낸 개수. Stop() 도중이면 -1.
+        // 주소 하나 실패는 흔하다 (예: 경로 없음).
+        // 하나씩 알리지 않고 마지막 오류만 onError 로 넘긴다.
+        // ---------------------------------------------------------
+        private static async Task<int> SendToAllAsync(
+            UdpClient client,
+            byte[] data,
+            List<IPAddress> addresses,
+            Action<Exception> onError)
+        {
+            int sent = 0;
+
+            foreach (IPAddress address in addresses)
+            {
+                try
+                {
+                    await client.SendAsync(
+                        data,
+                        data.Length,
+                        new IPEndPoint(
+                            address,
+                            Constants.DiscoveryPort));
+
+                    sent++;
+                }
+                catch (ObjectDisposedException)
+                {
+                    return -1;
+                }
+                catch (Exception ex)
+                {
+                    onError(ex);
+                }
+            }
+
+            return sent;
+        }
+
+
+        // ---------------------------------------------------------
+        // 내 PC 의 IPv4 망 목록
         // ---------------------------------------------------------
 
-        // 한 어댑터에서 훑는 범위의 최대 크기 (/24 = 254개)
+        // 한 어댑터에서 직접 훑는 범위의 최대 크기 (/24 = 254개)
         private const int MinSweepPrefixLength = 24;
 
         /// <summary>
-        /// 켜져 있는 IPv4 어댑터마다 (내 IP + 서브넷 마스크)로
-        /// 같은 망의 호스트 IP 목록을 만든다.
-        ///
-        /// - 내 IP, 127.x, 169.254.x 제외
-        /// - 마스크가 /24 보다 넓으면 (예: 255.255.0.0)
-        ///   내 IP 기준 /24 만 사용 (65,000개씩 보내지 않도록)
-        /// - 망이 두 개(예: 와이파이 + 핫스팟)면 양쪽 모두 포함
+        /// 켜져 있는 IPv4 어댑터의 (내 IP, prefix 길이) 목록과
+        /// 내 IP 전체.
         /// </summary>
-        private static List<IPAddress> GetUnicastTargets()
+        private sealed class LocalNetworks
         {
             // 내 IP 들 (모든 어댑터)
-            HashSet<uint> myAddresses =
+            public HashSet<uint> MyAddresses { get; } =
                 new HashSet<uint>();
 
-            // (내 IP, prefix 길이) 목록
-            List<(uint Address, int PrefixLength)> networks =
+            // (내 IP, prefix 길이). 169.254.x.x 도 포함, 127.x 는 제외
+            public List<(uint Address, int PrefixLength)> Networks { get; } =
                 new List<(uint, int)>();
+        }
+
+        private static LocalNetworks GetLocalNetworks()
+        {
+            LocalNetworks result =
+                new LocalNetworks();
 
             foreach (NetworkInterface nic in
                      NetworkInterface.GetAllNetworkInterfaces())
@@ -358,20 +424,88 @@ namespace MultiPcKvm.Network.Discovery
                     uint address =
                         ToUInt32(info.Address);
 
-                    myAddresses.Add(address);
+                    result.MyAddresses.Add(address);
 
-                    if (IsExcluded(address))
+                    if (IsLoopback(address))
                         continue;
 
-                    int prefixLength =
-                        GetPrefixLength(info);
-
-                    networks.Add(
-                        (address, prefixLength));
+                    result.Networks.Add(
+                        (address, GetPrefixLength(info)));
                 }
             }
 
+            return result;
+        }
 
+
+        // ---------------------------------------------------------
+        // 망별 Broadcast 주소 목록
+        // ---------------------------------------------------------
+
+        /// <summary>
+        /// 어댑터마다 (내 IP | ~마스크) 를 만든다.
+        ///
+        /// 예: 192.168.0.12/24   → 192.168.0.255
+        ///     169.254.37.5/16   → 169.254.255.255  (랜선 직결)
+        ///
+        /// 여기서는 마스크를 /24 로 줄이지 않는다.
+        /// Broadcast 는 한 번만 보내면 되므로 망이 넓어도 괜찮고,
+        /// 줄이면 169.254 망에서 상대에게 도착하지 않는다.
+        /// </summary>
+        private static List<IPAddress> GetSubnetBroadcasts(
+            LocalNetworks local)
+        {
+            HashSet<uint> seen =
+                new HashSet<uint>();
+
+            List<IPAddress> result =
+                new List<IPAddress>();
+
+            foreach ((uint address, int prefixLength) in local.Networks)
+            {
+                // /31, /32 는 Broadcast 주소가 없다.
+                if (prefixLength < 1 || prefixLength > 30)
+                    continue;
+
+                uint mask =
+                    uint.MaxValue << (32 - prefixLength);
+
+                uint broadcast =
+                    address | ~mask;
+
+                // 255.255.255.255 는 1) 에서 이미 보냈다.
+                if (broadcast == uint.MaxValue)
+                    continue;
+
+                if (seen.Add(broadcast))
+                {
+                    result.Add(
+                        FromUInt32(broadcast));
+                }
+            }
+
+            return result;
+        }
+
+
+        // ---------------------------------------------------------
+        // 직접 전송할 IP 목록 계산
+        // ---------------------------------------------------------
+
+        /// <summary>
+        /// 켜져 있는 IPv4 어댑터마다 (내 IP + 서브넷 마스크)로
+        /// 같은 망의 호스트 IP 목록을 만든다.
+        ///
+        /// - 내 IP, 127.x, 169.254.x 제외
+        ///   (169.254 는 /16 이라 /24 로 줄이면 상대의 세 번째 자리를
+        ///    거의 맞히지 못한다 → 망별 Broadcast 로 찾는다)
+        /// - 마스크가 /24 보다 넓으면 (예: 255.255.0.0)
+        ///   내 IP 기준 /24 만 사용 (65,000개씩 보내지 않도록)
+        /// - 망이 두 개(예: 와이파이 + 핫스팟)면 양쪽 모두 포함
+        /// </summary>
+        private static List<IPAddress> GetUnicastTargets(
+            LocalNetworks local)
+        {
             // 망마다 호스트 IP 나열 (중복 제거)
             HashSet<uint> seen =
                 new HashSet<uint>();
@@ -379,8 +513,12 @@ namespace MultiPcKvm.Network.Discovery
             List<IPAddress> targets =
                 new List<IPAddress>();
 
-            foreach ((uint address, int prefixLength) in networks)
+            foreach ((uint address, int prefixLength) in local.Networks)
             {
+                // 169.254.x.x 망은 직접 탐색하지 않는다.
+                if (IsExcluded(address))
+                    continue;
+
                 // /31, /32 는 같은 망에 다른 PC 가 없다.
                 if (prefixLength > 30)
                     continue;
@@ -403,7 +541,7 @@ namespace MultiPcKvm.Network.Discovery
                 // network 주소와 broadcast 주소는 제외
                 for (uint host = network + 1; host < broadcast; host++)
                 {
-                    if (myAddresses.Contains(host))
+                    if (local.MyAddresses.Contains(host))
                         continue;
 
                     if (IsExcluded(host))
@@ -455,6 +593,14 @@ namespace MultiPcKvm.Network.Discovery
 
             return System.Numerics.BitOperations.PopCount(
                 maskValue);
+        }
+
+
+        // 127.x.x.x (Loopback)
+        private static bool IsLoopback(
+            uint address)
+        {
+            return (byte)(address >> 24) == 127;
         }
 
 
