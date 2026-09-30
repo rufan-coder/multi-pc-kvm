@@ -97,6 +97,10 @@ namespace MultiPcKvm.Wpf
         // -1 은 아직 없다는 뜻.
         private int _lastCode = -1;
 
+        // 지금 떠 있는 코드 입력 창. 없으면 null.
+        // 다른 기기가 먼저 이 PC 에 연결하면 이 창을 닫는다. (HandlePairRequest)
+        private PairCodeWindow? _pairDialog;
+
         // 재연결이 진행 중인지. 0.3초마다 겹쳐서 도는 걸 막는다.
         private bool _reconnecting;
         private int _reconnectCount;
@@ -707,6 +711,15 @@ namespace MultiPcKvm.Wpf
                     return;
 
                 default:
+                    // 코드를 통과해서 조종이 허락된 동안에만 입력을 실행한다.
+                    //
+                    // 조종당하는 쪽에서 [연결 끊기] 를 누르면 _incomingPaired 가 바로 false 가 된다.
+                    // 상대가 끊었다는 신호(Unpair)를 받기 전에 보낸 입력이 조금 더 올 수 있는데,
+                    // 그것까지 여기서 버린다. 누른 순간부터 내 PC 는 더 이상 움직이지 않는다.
+                    // (예전에는 이 검사가 없어서 코드 확인 없이 들어온 입력도 실행됐다)
+                    if (!_incomingPaired)
+                        return;
+
                     _lastInputAt = DateTime.Now;
                     _receiver?.Apply(message);
                     return;
@@ -749,6 +762,16 @@ namespace MultiPcKvm.Wpf
                 // (DB 는 화면 담당 스레드에서만 쓰기로 했으므로 여기 안에서 부른다)
                 if (result == PairOk && _peerItem != null)
                     SaveTrustedDevice(_peerItem);
+
+                // 내가 코드 입력 창을 띄워둔 사이에 상대가 먼저 연결했다.
+                // 먼저 연결한 쪽이 이기므로 내 입력 창은 닫는다.
+                // (DialogResult 를 넣으면 창이 닫히고 ShowDialog 가 false 를 돌려준다)
+                if (result == PairOk && _pairDialog != null)
+                {
+                    DiagLog.Write("코드 입력 창 닫음 | 상대가 먼저 연결함");
+                    _pairDialog.DialogResult = false;
+                    _pairDialog = null;
+                }
 
                 ShowHint(result switch
                 {
@@ -895,13 +918,24 @@ namespace MultiPcKvm.Wpf
             {
                 bool isPeer = _peerItem != null && d.DeviceId == _peerItem.DeviceId;
 
+                // 이 기기가 지금 나를 조종 중인가 (코드까지 통과한 상대)
+                d.IsControllingMe = isPeer && _incomingPaired && _session == null;
+
+                // 이 줄이 지금 연결 상대인가 (내가 조종 중이든, 나를 조종 중이든)
+                bool isMyLink = d.IsConnected || d.IsControllingMe;
+
                 // 버튼을 잠그는 경우 두 가지
-                //   · 조종당하는 동안 → 모든 버튼 (한 방향만)
+                //   · 연결 중(조종하는 쪽·조종당하는 쪽 둘 다) → 연결 상대가 아닌 모든 버튼
+                //     연결 상대의 [연결 끊기] 만 열어둔다. 양쪽 다 언제든 끊을 수 있어야 안전하다.
+                //     예전에는 조종하는 쪽은 다른 기기를 누르면 지금 연결을 끊고 갈아탔다.
+                //     실수로 누르면 조종이 끊기므로 막았다. 다른 기기로 가려면 먼저 끊는다.
                 //   · 꺼져 있는 기기(회색) → 그 줄의 [연결] 버튼
                 //     마지막으로 저장된 IP 로 붙으려다 실패하기 때문이다.
                 //     네트워크를 바꾸면 IP 가 달라져 있다.
                 //     검색에 다시 잡히면 새 IP 로 바뀌고 버튼도 풀린다.
-                d.IsLocked = beingControlled || (!d.IsOnline && !d.IsConnected);
+                bool anyLink = _session != null || beingControlled;
+
+                d.IsLocked = !isMyLink && (anyLink || !d.IsOnline);
 
                 if (isPeer && beingControlled)
                     d.StatusText = d.IpAddress + " · 이 기기가 내 PC 를 조종 중";
@@ -919,7 +953,7 @@ namespace MultiPcKvm.Wpf
             if (DateTime.Now >= _hintHoldUntil)
             {
                 HintText.Text = beingControlled
-                        ? "상대가 이 PC 를 조종하고 있습니다. 상대가 연결을 끊으면 이 PC 에서도 연결할 수 있습니다."
+                        ? "상대가 이 PC 를 조종하고 있습니다. 그 기기의 [연결 끊기] 를 누르면 이 PC 에서도 끊을 수 있습니다."
                         : _session != null
                             ? "마우스를 화면 오른쪽 끝까지 밀면 상대 PC 로 넘어갑니다. " +
                               "돌아오려면 상대 화면의 왼쪽 끝까지 미세요."
@@ -1142,6 +1176,13 @@ namespace MultiPcKvm.Wpf
                 return;
             }
 
+            // 조종당하는 쪽에서 [연결 끊기]
+            if (item.IsControllingMe)
+            {
+                DisconnectIncoming();
+                return;
+            }
+
             // 재연결이 돌고 있는 중에 누르면 서로 꼬인다. 잠깐 막는다.
             if (_reconnecting)
             {
@@ -1168,9 +1209,16 @@ namespace MultiPcKvm.Wpf
                 return;
             }
 
-            // 이미 조종 중이면 먼저 멈춘다. 지금은 1:1 만 지원한다.
+            // 내가 다른 기기를 조종 중이면 연결하지 않는다.
+            //
+            // 예전에는 지금 조종을 멈추고 이 기기로 갈아탔다.
+            // 실수로 누르면 조종이 끊기므로 막았다. 버튼도 잠겨 있지만(Tick),
+            // 잠기기 직전(0.3초 틈)에 눌렸을 수 있어서 여기서 한 번 더 막는다.
             if (_session != null)
-                Disconnect();
+            {
+                ShowHint("다른 기기와 연결 중입니다. 먼저 [연결 끊기] 를 누르세요.", 4);
+                return;
+            }
 
             await ConnectTo(item);
         }
@@ -1180,8 +1228,34 @@ namespace MultiPcKvm.Wpf
             // ── 1) 상대 화면에 뜬 코드를 입력받는다 ──
             var dialog = new PairCodeWindow(item.Name) { Owner = this };
 
-            if (dialog.ShowDialog() != true)
+            // 입력하는 사이에 다른 기기가 먼저 이 PC 에 연결하면
+            // HandlePairRequest 에서 이 창을 닫는다. 그래서 들고 있는다.
+            _pairDialog = dialog;
+
+            bool? entered;
+
+            try
+            {
+                entered = dialog.ShowDialog();
+            }
+            finally
+            {
+                _pairDialog = null;
+            }
+
+            if (entered != true)
                 return;
+
+            // 창이 닫힌 뒤 한 번 더 확인한다. (먼저 연결한 쪽이 이긴다)
+            //
+            // [확인] 을 누른 것과 거의 같은 순간에 다른 기기가 먼저 연결했을 수 있다.
+            // 그대로 진행하면, 다른 기기로 가려던 경우 지금 이 PC 를 조종 중인 줄을 끊어버린다.
+            if (IsBeingControlled() || _session != null)
+            {
+                DiagLog.Write($"연결 취소 | {item.Name} | 코드 입력 중에 다른 연결이 먼저 됨");
+                ShowHint("다른 기기가 먼저 연결해서 연결하지 않았습니다.", 5);
+                return;
+            }
 
             int code = dialog.Code;
 
@@ -1256,8 +1330,11 @@ namespace MultiPcKvm.Wpf
                     {
                         PairBusy => (
                             "지금 연결할 수 없음",
-                            $"{item.Name} 이(가) 지금 다른 쪽을 조종하고 있어서 연결할 수 없습니다. " +
-                            "상대가 연결을 끊은 뒤 다시 시도하세요."),
+                            // Busy 는 두 경우다. 상대가 다른 기기와 연결 중이거나,
+                            // 상대도 같은 순간 나에게 연결을 거는 중이었거나(동시에 Enter).
+                            // 둘 다 맞는 문구로 쓴다.
+                            $"{item.Name} 이(가) 지금 다른 연결 중이라 연결할 수 없습니다. " +
+                            "잠시 후 다시 시도하세요."),
 
                         PairNoAnswer => (
                             "응답 없음",
@@ -1487,6 +1564,38 @@ namespace MultiPcKvm.Wpf
             }
 
             HintText.Text = "연결할 기기의 [연결] 을 누르세요.";
+        }
+
+        // 조종당하는 쪽에서 끊는다.
+        //
+        // 조종하는 쪽의 Disconnect 와 같은 신호(Unpair)를 보낸다.
+        // 상대는 Unpair 를 받으면 조종을 멈추고, 자동으로 다시 붙지도 않는다.
+        // (OnPeerMessage 의 Unpair 처리 → Disconnect(notifyPeer: false) → _lastCode = -1)
+        //
+        // 신호가 늦게 도착해도 괜찮다. 여기서 _incomingPaired 를 먼저 내리므로
+        // 그사이 들어오는 입력은 OnPeerMessage 에서 버려진다.
+        private void DisconnectIncoming()
+        {
+            DiagLog.Write($"조종당하는 쪽에서 끊음 | {_peerItem?.Name}");
+
+            // 1) 입력 받기를 바로 멈춘다.
+            _incomingPaired = false;
+
+            // 2) 상대가 눌러놓은 키·마우스 버튼이 있으면 떼준다.
+            //    안 하면 Shift 등이 눌린 채로 남을 수 있다.
+            _receiver?.ReleaseAll();
+
+            // 3) "최근 2초 안에 입력을 받았다" 기록도 지운다.
+            //    안 지우면 끊은 뒤 2초 동안 버튼이 잠겨 있다. (IsBeingControlled)
+            _lastInputAt = DateTime.MinValue;
+
+            // 4) 상대에게 알린다. TCP 줄은 끊지 않는다. (Disconnect 와 같은 이유)
+            _ = SendUnpairAsync();
+
+            if (_peerItem != null)
+                _peerItem.IsControllingMe = false;
+
+            ShowHint("연결을 끊었습니다.", 4);
         }
 
         private async Task SendUnpairAsync()

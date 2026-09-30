@@ -62,6 +62,21 @@ namespace MultiPcKvm.Wpf
             }
         }
 
+        // 이 기기가 지금 내 PC 를 조종하고 있는가. (조종당하는 쪽에서만 true)
+        //
+        // IsConnected 는 "내가 이 기기를 조종 중" 이라는 뜻이라 따로 둔다.
+        // 이게 true 면 조종당하는 쪽에서도 [연결 끊기] 를 눌러 끊을 수 있다.
+        private bool _isControllingMe;
+        public bool IsControllingMe
+        {
+            get => _isControllingMe;
+            set
+            {
+                if (Set(ref _isControllingMe, value))
+                    OnPropertyChanged(nameof(ActionText));
+            }
+        }
+
         // 버튼을 잠갔는가.
         //
         // 누군가 내 PC 를 조종하는 동안에는 목록의 모든 버튼을 잠근다.
@@ -106,7 +121,8 @@ namespace MultiPcKvm.Wpf
         }
 
         // 버튼에 표시될 글자
-        public string ActionText => IsConnected ? "연결 끊기" : "연결";
+        // 내가 조종 중이든, 상대가 나를 조종 중이든 [연결 끊기] 로 보인다.
+        public string ActionText => IsConnected || IsControllingMe ? "연결 끊기" : "연결";
 
 
         // ── 알림 장치 ─────────────────────────────────────────
