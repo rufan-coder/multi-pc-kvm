@@ -528,9 +528,17 @@ namespace MultiPcKvm.Wpf
 
             // 연결 중인 기기는 못 지운다.
             // 지우는 순간 상대가 "저장 안 된 기기" 가 되는데, 연결은 살아 있어서 헷갈린다.
-            if (item.IsConnected ||
-                (item == _peerItem && _peer?.IsTcpConnected == true))
+            //
+            // "연결 중" 은 조종이 실제로 걸려 있을 때만이다. (IsLinkBusy)
+            //   · 내가 조종 중 (_session)
+            //   · 상대가 나를 조종 중 (_incomingPaired)
+            //
+            // 예전에는 TCP 줄이 살아 있는지(IsTcpConnected)로 봤는데, 그게 버그였다.
+            // [연결 끊기] 는 조종만 멈추고 TCP 줄은 일부러 남겨둔다. (Disconnect 참고)
+            // 그래서 끊은 뒤에도 "연결 중" 으로 판단돼서 삭제가 안 됐다.
+            if (item.IsConnected || (item == _peerItem && IsLinkBusy()))
             {
+                DiagLog.Write($"삭제 거절 | {item.Name} | 조종 중");
                 ShowHint("연결 중인 기기는 삭제할 수 없습니다. 먼저 연결을 끊으세요.", 4);
                 return;
             }
@@ -554,6 +562,7 @@ namespace MultiPcKvm.Wpf
             }
 
             item.IsSaved = false;
+            DiagLog.Write($"삭제함 | {item.Name} {item.DeviceId} | 결과 {result}");
 
             // 꺼져 있는 기기면 목록에서도 뺀다.
             // 켜져 있는 기기는 검색에 잡히고 있으니 "저장 안 된 기기" 로 남긴다.
