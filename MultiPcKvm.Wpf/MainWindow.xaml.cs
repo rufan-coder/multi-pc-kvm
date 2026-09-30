@@ -1326,8 +1326,20 @@ namespace MultiPcKvm.Wpf
                 {
                     // 거절 이유마다 안내를 다르게 한다.
                     // 전부 "코드가 틀렸다" 로 보여주면 진짜 이유를 못 찾는다.
+                    // 답이 없을 때, 줄이 이미 끊겨 있는지 본다.
+                    //
+                    // 상대가 다른 기기와 연결 중이면 상대 쪽(TcpTransport)이 내 줄을 받자마자 끊는다.
+                    // 그래서 코드를 보내도 답이 안 오고, 줄은 끊겨 있다.
+                    // 상대 프로그램이 꺼져 있으면 위의 연결 단계에서 이미 실패하므로 여기까지 오지 않는다.
+                    bool droppedByPeer = result == PairNoAnswer && !_peer.IsTcpConnected;
+
                     (string status, string hint) = result switch
                     {
+                        PairNoAnswer when droppedByPeer => (
+                            "지금 연결할 수 없음",
+                            $"{item.Name} 이(가) 연결을 받지 않았습니다. " +
+                            "다른 기기와 연결 중일 수 있습니다. 잠시 후 다시 시도하세요."),
+
                         PairBusy => (
                             "지금 연결할 수 없음",
                             // Busy 는 두 경우다. 상대가 다른 기기와 연결 중이거나,
