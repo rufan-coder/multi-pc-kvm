@@ -79,6 +79,11 @@ namespace MultiPcKvm.Network.Transport
             // 양쪽이 똑같은 기준으로 하나를 고르는 데 쓴다.
             public IPEndPoint? ServerEndPoint { get; }
 
+            // 이 연결의 상대 PC IP (방향과 무관하게 항상 RemoteEndPoint)
+            //
+            // 두 연결이 "같은 상대와 동시에 건 줄"인지 확인하는 데 쓴다.
+            public IPAddress? PeerAddress { get; }
+
             public ConnectionContext(
                 TcpClient client,
                 NetworkStream stream,
@@ -96,6 +101,9 @@ namespace MultiPcKvm.Network.Transport
 
                 ServerEndPoint =
                     Normalize(endPoint as IPEndPoint);
+
+                PeerAddress =
+                    Normalize(client.Client.RemoteEndPoint as IPEndPoint)?.Address;
             }
 
             // IPv4-mapped IPv6(::ffff:1.2.3.4) → IPv4 로 통일
@@ -367,9 +375,14 @@ namespace MultiPcKvm.Network.Transport
         ///
         /// 규칙:
         ///   1. 현재 연결이 없거나 죽어 있으면 → candidate 등록
-        ///   2. 방향이 다른 연결이 동시에 생김  → IsPreferred 로 하나 선택
+        ///   2. 같은 상대 PC와 방향이 다른 연결이 동시에 생김
+        ///      → IsPreferred 로 하나 선택
         ///      (양쪽 PC가 같은 규칙으로 같은 연결을 고른다)
-        ///   3. 그 외(같은 방향의 두 번째 연결) → 기존 유지, candidate 버림
+        ///   3. 그 외 → 기존 유지, candidate 버림
+        ///      - 같은 방향의 두 번째 연결
+        ///      - 다른 PC 가 걸어온 연결
+        ///        (예: A 가 B 를 조종 중인데 C 가 A 에 연결
+        ///         → C 의 연결이 A–B 연결을 밀어내면 안 된다)
         /// </summary>
         private bool TryRegisterConnection(
             ConnectionContext candidate)
@@ -390,6 +403,7 @@ namespace MultiPcKvm.Network.Transport
                     registered = true;
                 }
                 else if (current.IsOutbound != candidate.IsOutbound &&
+                         IsSamePeer(current, candidate) &&
                          IsPreferred(candidate, current))
                 {
                     _connection = candidate;
@@ -408,6 +422,25 @@ namespace MultiPcKvm.Network.Transport
             toDispose?.Dispose();
 
             return registered;
+        }
+
+
+        /// <summary>
+        /// 두 연결의 상대 PC IP 가 같은지 확인한다.
+        ///
+        /// IsPreferred 는 "같은 두 PC 가 동시에 건 줄" 중 하나를 고르는 규칙이다.
+        /// 상대가 다르면 동시 연결이 아니라 제3자의 연결이므로
+        /// 비교하지 않고 새 연결을 거부해야 한다.
+        ///
+        /// IP 를 모르면 다른 PC 로 본다. (기존 연결 유지 쪽이 안전)
+        /// </summary>
+        private static bool IsSamePeer(
+            ConnectionContext a,
+            ConnectionContext b)
+        {
+            return a.PeerAddress != null &&
+                   b.PeerAddress != null &&
+                   a.PeerAddress.Equals(b.PeerAddress);
         }
 
 
