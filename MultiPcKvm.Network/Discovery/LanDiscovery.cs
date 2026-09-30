@@ -1,8 +1,8 @@
 ﻿using MultiPcKvm.Common;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net;
-using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
@@ -19,11 +19,34 @@ namespace MultiPcKvm.Network.Discovery
     //   3) 같은 망 IP 전부에 직접 전송 (Unicast Sweep)
     //      → 학교/회사 와이파이처럼 공유기가 Broadcast 를 막는 환경 대응
     //
+    // 소켓 구성:
+    //   - 수신용 소켓 1개 : (0.0.0.0, 45001)
+    //       모든 어댑터로 들어오는 패킷을 받는다.
+    //       어느 어댑터로 들어왔는지(IP_PKTINFO)도 같이 받는다.
+    //   - 어댑터별 소켓   : (내 IPv4 주소, 45001) — 어댑터 주소마다 1개
+    //       2), 3) 과 대답(RESPONSE)을 이 소켓으로 보낸다.
+    //       출발 주소가 그 어댑터 주소이므로 Windows 가 반드시 그 어댑터로 내보낸다.
+    //
+    // 왜 어댑터별 소켓이 필요한가:
+    //   랜선 직결(169.254.x.x)과 다른 169.254 어댑터(Npcap Loopback,
+    //   IP 없는 Hyper-V 스위치 등)가 같이 켜져 있으면, 0.0.0.0 소켓에서 보낸
+    //   169.254.x.x 패킷은 Windows 가 우선순위 높은 어댑터 하나로만 내보낸다.
+    //   그게 랜선이 아니면 상대를 못 찾는다.
+    //
+    // 받은 어댑터는 LocalRoutes 에 기억해 두고,
+    // TcpTransport / UdpTransport 가 연결할 때 그 어댑터를 지정한다.
+    //
     // 나중에 필요하면 이 부분을 mDNS 방식으로 교체할 수 있다.
     public class LanDiscovery
     {
         // 수신 오류가 연속으로 이 횟수 이상 나면 조금 길게 쉰다.
         private const int MaxConsecutiveReceiveErrors = 5;
+
+        // 한 어댑터에서 직접 훑는 범위의 최대 크기 (/24 = 254개)
+        private const int MinSweepPrefixLength = 24;
+
+        // Windows: SIO_UDP_CONNRESET
+        private const int SioUdpConnReset = -1744830452;
 
         // 이 PC를 구분하기 위한 고정 ID
         //
@@ -31,11 +54,18 @@ namespace MultiPcKvm.Network.Discovery
         // 저장해 두고 매번 같은 값을 돌려준다.
         private readonly Guid _deviceId;
 
-        // UDP 통신 객체
+        // 수신용 소켓 (0.0.0.0, 45001)
         private UdpClient? _udpClient;
 
         // 검색 대기 취소용
         private CancellationTokenSource? _cts;
+
+        // 어댑터별 소켓 (키: 어댑터 주소)
+        private readonly Dictionary<uint, AdapterSocket> _adapterSockets =
+            new Dictionary<uint, AdapterSocket>();
+
+        private readonly object _adapterLock =
+            new object();
 
         // 프로그램이 사용하는 TCP 포트
         private int _tcpPort;
@@ -74,6 +104,55 @@ namespace MultiPcKvm.Network.Discovery
 
 
         // ---------------------------------------------------------
+        // 어댑터별 소켓 하나
+        // ---------------------------------------------------------
+        private sealed class AdapterSocket
+        {
+            public LocalAdapterAddress Info { get; }
+
+            public UdpClient Client { get; }
+
+            // 이 소켓의 수신 루프만 끝낼 때 쓴다. (어댑터가 사라졌을 때)
+            public CancellationTokenSource Cts { get; }
+
+            public AdapterSocket(
+                LocalAdapterAddress info,
+                UdpClient client,
+                CancellationToken stopToken)
+            {
+                Info = info;
+                Client = client;
+                Cts = CancellationTokenSource.CreateLinkedTokenSource(stopToken);
+            }
+
+            public void Close()
+            {
+                try { Cts.Cancel(); } catch { }
+                try { Client.Close(); Client.Dispose(); } catch { }
+                try { Cts.Dispose(); } catch { }
+            }
+        }
+
+        // 받은 패킷 하나 + 어느 내 어댑터로 들어왔는지
+        private readonly struct Received
+        {
+            public byte[] Buffer { get; }
+            public IPEndPoint Remote { get; }
+            public LocalAdapterAddress? Local { get; }
+
+            public Received(
+                byte[] buffer,
+                IPEndPoint remote,
+                LocalAdapterAddress? local)
+            {
+                Buffer = buffer;
+                Remote = remote;
+                Local = local;
+            }
+        }
+
+
+        // ---------------------------------------------------------
         // 생성자
         // ---------------------------------------------------------
         public LanDiscovery()
@@ -91,6 +170,9 @@ namespace MultiPcKvm.Network.Discovery
         ///
         /// 실패하면 소켓을 정리한 뒤 예외를 그대로 던진다.
         /// (예: 45001 포트를 다른 프로그램이 사용 중, 방화벽 등)
+        ///
+        /// 어댑터별 소켓은 만들다 실패해도 예외를 던지지 않는다.
+        /// (그 어댑터만 예전처럼 수신용 소켓으로 보낸다)
         /// </summary>
         public async Task StartAsync(int tcpPort)
         {
@@ -102,28 +184,16 @@ namespace MultiPcKvm.Network.Discovery
 
             try
             {
-                UdpClient client = new UdpClient();
+                UdpClient client = new UdpClient(AddressFamily.InterNetwork);
 
                 _udpClient = client;
 
-                // 브로드캐스트 허용
-                client.EnableBroadcast = true;
+                ConfigureSocket(client);
 
-                // Windows 전용:
-                // UDP Broadcast 후 상대 포트가 닫혀 있어도
-                // SIO_UDP_CONNRESET 때문에 소켓이 망가지는 것을 방지
-                if (OperatingSystem.IsWindows())
-                {
-                    client.Client.IOControl(
-                        (IOControlCode)(-1744830452),
-                        new byte[] { 0, 0, 0, 0 },
-                        null);
-                }
-
-                // DiscoveryPort(45001)에서 수신
+                // 어느 어댑터로 들어왔는지 받기 (IP_PKTINFO)
                 client.Client.SetSocketOption(
-                    SocketOptionLevel.Socket,
-                    SocketOptionName.ReuseAddress,
+                    SocketOptionLevel.IP,
+                    SocketOptionName.PacketInformation,
                     true);
 
                 client.Client.Bind(
@@ -136,11 +206,15 @@ namespace MultiPcKvm.Network.Discovery
                 // 소켓을 인자로 넘겨서
                 // Stop() 이 _udpClient 를 null 로 바꿔도
                 // 루프가 NullReferenceException 으로 죽지 않게 한다.
-                _ = ListenLoopAsync(
-                    client,
-                    _cts.Token);
+                CancellationToken token = _cts.Token;
+
+                _ = ReceiveLoopAsync(
+                    ct => ReceiveOnListenSocketAsync(client, ct),
+                    "수신용",
+                    token);
 
                 // 프로그램 시작 시 다른 PC 검색
+                // (어댑터별 소켓은 DiscoverAsync 안에서 만든다)
                 await DiscoverAsync();
             }
             catch (Exception ex)
@@ -156,20 +230,210 @@ namespace MultiPcKvm.Network.Discovery
         }
 
 
+        // 모든 검색 소켓 공통 설정
+        private static void ConfigureSocket(
+            UdpClient client)
+        {
+            // 브로드캐스트 허용
+            client.EnableBroadcast = true;
+
+            // Windows 전용:
+            // UDP Broadcast 후 상대 포트가 닫혀 있어도
+            // SIO_UDP_CONNRESET 때문에 소켓이 망가지는 것을 방지
+            if (OperatingSystem.IsWindows())
+            {
+                client.Client.IOControl(
+                    (IOControlCode)SioUdpConnReset,
+                    new byte[] { 0, 0, 0, 0 },
+                    null);
+            }
+
+            // 수신용 (0.0.0.0, 45001) 과 어댑터별 (내IP, 45001) 이
+            // 같은 포트를 나눠 쓰도록 허용
+            client.Client.SetSocketOption(
+                SocketOptionLevel.Socket,
+                SocketOptionName.ReuseAddress,
+                true);
+        }
+
+
+        // ---------------------------------------------------------
+        // 어댑터별 소켓 맞추기
+        //
+        // 랜선을 꽂거나 뽑으면 어댑터 주소가 생기거나 사라진다.
+        // DiscoverAsync 때마다(WPF 는 3초마다) 지금 어댑터 목록과 비교해
+        // 새 주소는 소켓을 만들고, 사라진 주소는 소켓을 닫는다.
+        //
+        // 반환: 지금 어댑터 목록
+        // ---------------------------------------------------------
+        private List<LocalAdapterAddress> SyncAdapterSockets()
+        {
+            List<LocalAdapterAddress> adapters;
+
+            try
+            {
+                adapters = LocalRoutes.GetAdapters();
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine(
+                    $"네트워크 어댑터 조회 실패: {ex.Message}");
+
+                return new List<LocalAdapterAddress>();
+            }
+
+            CancellationTokenSource? cts = _cts;
+
+            if (cts == null || _udpClient == null)
+                return adapters;
+
+            List<AdapterSocket> toClose =
+                new List<AdapterSocket>();
+
+            List<AdapterSocket> toStart =
+                new List<AdapterSocket>();
+
+            lock (_adapterLock)
+            {
+                // 사라졌거나 바뀐 주소 → 닫기
+                foreach (KeyValuePair<uint, AdapterSocket> pair in _adapterSockets.ToList())
+                {
+                    LocalAdapterAddress? now =
+                        adapters.Find(a => a.AddressValue == pair.Key);
+
+                    if (now == null ||
+                        now.InterfaceIndex != pair.Value.Info.InterfaceIndex ||
+                        now.PrefixLength != pair.Value.Info.PrefixLength)
+                    {
+                        toClose.Add(pair.Value);
+                        _adapterSockets.Remove(pair.Key);
+                    }
+                }
+
+                // 새 주소 → 만들기
+                foreach (LocalAdapterAddress adapter in adapters)
+                {
+                    if (_adapterSockets.ContainsKey(adapter.AddressValue))
+                        continue;
+
+                    UdpClient? client = null;
+
+                    try
+                    {
+                        client = new UdpClient(AddressFamily.InterNetwork);
+
+                        ConfigureSocket(client);
+
+                        client.Client.Bind(
+                            new IPEndPoint(
+                                adapter.Address,
+                                Constants.DiscoveryPort));
+
+                        AdapterSocket socket =
+                            new AdapterSocket(
+                                adapter,
+                                client,
+                                cts.Token);
+
+                        client = null;
+
+                        _adapterSockets[adapter.AddressValue] = socket;
+                        toStart.Add(socket);
+                    }
+                    catch (Exception ex)
+                    {
+                        // 이 어댑터는 예전처럼 수신용 소켓으로 보낸다.
+                        Console.WriteLine(
+                            $"어댑터 소켓 생성 실패 ({adapter.AdapterName} {adapter.Address}): {ex.Message}");
+
+                        client?.Dispose();
+                    }
+                }
+            }
+
+            foreach (AdapterSocket socket in toClose)
+            {
+                Console.WriteLine(
+                    $"어댑터 소켓 닫음: {socket.Info.AdapterName} {socket.Info.Address}");
+
+                socket.Close();
+            }
+
+            foreach (AdapterSocket socket in toStart)
+            {
+                Console.WriteLine(
+                    $"어댑터 소켓 열림: {socket.Info.AdapterName} {socket.Info.Address}");
+
+                AdapterSocket s = socket;
+
+                _ = ReceiveLoopAsync(
+                    ct => ReceiveOnAdapterSocketAsync(s, ct),
+                    s.Info.Address.ToString(),
+                    s.Cts.Token);
+            }
+
+            return adapters;
+        }
+
+        private AdapterSocket? GetAdapterSocket(
+            LocalAdapterAddress? local)
+        {
+            if (local == null)
+                return null;
+
+            lock (_adapterLock)
+            {
+                return _adapterSockets.TryGetValue(
+                    local.AddressValue,
+                    out AdapterSocket? socket)
+                    ? socket
+                    : null;
+            }
+        }
+
+        // 어댑터 번호 → 그 어댑터의 내 주소
+        // (remote 와 같은 망인 주소를 우선)
+        private LocalAdapterAddress? FindLocalByInterface(
+            int interfaceIndex,
+            IPAddress remote)
+        {
+            uint remoteValue =
+                LocalRoutes.ToUInt32(remote);
+
+            lock (_adapterLock)
+            {
+                LocalAdapterAddress? fallback = null;
+
+                foreach (AdapterSocket socket in _adapterSockets.Values)
+                {
+                    if (socket.Info.InterfaceIndex != interfaceIndex)
+                        continue;
+
+                    if (socket.Info.Contains(remoteValue))
+                        return socket.Info;
+
+                    fallback ??= socket.Info;
+                }
+
+                return fallback;
+            }
+        }
+
+
         // ---------------------------------------------------------
         // LAN에 검색 요청 보내기
         // ---------------------------------------------------------
         /// <summary>
         /// 검색 요청(DISCOVER)을 보낸다.
         ///
-        /// 1) 255.255.255.255 Broadcast
-        /// 2) 켜져 있는 IPv4 어댑터마다 그 망의 Broadcast 주소로 전송
+        /// 1) 255.255.255.255 Broadcast (수신용 소켓)
+        /// 2) 어댑터마다 그 망의 Broadcast 주소로 전송 (그 어댑터 소켓)
         ///    (내 IP | ~마스크. 예: 192.168.0.255, 169.254.255.255)
-        /// 3) 켜져 있는 IPv4 어댑터마다, 같은 망의 IP 전부에 하나씩 직접 전송
+        /// 3) 어댑터마다 같은 망의 IP 전부에 하나씩 직접 전송 (그 어댑터 소켓)
         ///
         /// 받는 쪽은 보낸 사람 주소로 직접 RESPONSE 를 보내므로
         /// 어느 쪽으로 도착해도 검색된다.
-        /// (같은 PC 가 두 번 응답할 수 있지만 DeviceId 가 같으므로 목록은 하나)
+        /// (같은 PC 가 여러 번 응답할 수 있지만 DeviceId 가 같으므로 목록은 하나)
         /// </summary>
         public async Task DiscoverAsync()
         {
@@ -177,6 +441,10 @@ namespace MultiPcKvm.Network.Discovery
 
             if (client == null)
                 return;
+
+            // 랜선을 꽂거나 뽑았으면 어댑터별 소켓을 다시 맞춘다.
+            List<LocalAdapterAddress> adapters =
+                SyncAdapterSockets();
 
             string message =
                 $"DISCOVER|{_deviceId}|{Environment.MachineName}|{_tcpPort}";
@@ -189,7 +457,7 @@ namespace MultiPcKvm.Network.Discovery
             // 1) Broadcast
             //
             // 막는 공유기가 많지만, 되는 환경에서는 가장 빠르다.
-            // 실패해도 아래 직접 전송은 계속한다.
+            // 실패해도 아래 전송은 계속한다.
             // -----------------------------------------------------
 
             Exception? broadcastError = null;
@@ -217,79 +485,111 @@ namespace MultiPcKvm.Network.Discovery
             }
 
 
-            // -----------------------------------------------------
-            // 어댑터 정보는 한 번만 읽어서 2), 3) 에 같이 쓴다.
-            // -----------------------------------------------------
-
-            LocalNetworks networks;
-
-            try
-            {
-                networks = GetLocalNetworks();
-            }
-            catch (Exception ex)
-            {
-                // 어댑터 정보를 못 읽으면 2), 3) 만 건너뛴다.
-                Console.WriteLine(
-                    $"네트워크 어댑터 조회 실패: {ex.Message}");
-
-                networks = new LocalNetworks();
-            }
-
             Exception? lastSendError = null;
 
+            HashSet<uint> myAddresses =
+                new HashSet<uint>(
+                    adapters.Select(a => a.AddressValue));
 
-            // -----------------------------------------------------
-            // 2) 어댑터마다 그 망의 Broadcast 주소로 전송
-            //
-            // 255.255.255.255 는 Windows 가 어댑터 하나(보통 우선순위가
-            // 높은 와이파이)로만 내보낸다. 그래서 랜선 직결(169.254.x.x)처럼
-            // 와이파이와 동시에 켜진 망에는 도착하지 않는다.
-            //
-            // 169.254.255.255 처럼 그 망의 주소로 보내면
-            // Windows 가 주소에 맞는 어댑터로 내보낸다.
-            // -----------------------------------------------------
+            // 수신용 소켓으로 대신 보낸 망 Broadcast (중복 방지용)
+            HashSet<uint> fallbackBroadcasts =
+                new HashSet<uint>();
 
-            List<IPAddress> subnetBroadcasts =
-                GetSubnetBroadcasts(networks);
+            // 직접 전송 대상 (중복 방지용)
+            HashSet<uint> seenTargets =
+                new HashSet<uint>();
 
-            int subnetSent =
-                await SendToAllAsync(
-                    client,
-                    data,
-                    subnetBroadcasts,
-                    ex => lastSendError = ex);
+            int subnetTotal = 0;
+            int subnetSent = 0;
+            int unicastTotal = 0;
+            int unicastSent = 0;
 
-            if (subnetSent < 0)
-                return;     // Stop() 도중
+            foreach (LocalAdapterAddress adapter in adapters)
+            {
+                // 이 어댑터 소켓. 못 만들었으면 수신용 소켓으로 보낸다.
+                AdapterSocket? adapterSocket =
+                    GetAdapterSocket(adapter);
+
+                UdpClient sender =
+                    adapterSocket?.Client ?? client;
 
 
-            // -----------------------------------------------------
-            // 3) 같은 망 IP 전부에 직접 전송
-            // -----------------------------------------------------
+                // -------------------------------------------------
+                // 2) 그 망의 Broadcast
+                //
+                // 255.255.255.255 는 Windows 가 어댑터 하나로만 내보낸다.
+                // 어댑터 소켓에서 그 망 주소로 보내면
+                // 반드시 그 어댑터로 나간다.
+                //
+                // 169.254 어댑터가 둘이어도 소켓이 따로라
+                // 둘 다 169.254.255.255 를 보낸다.
+                // -------------------------------------------------
 
-            List<IPAddress> targets =
-                GetUnicastTargets(networks);
+                IPAddress? subnetBroadcast =
+                    adapter.SubnetBroadcast;
 
-            int sent =
-                await SendToAllAsync(
-                    client,
+                bool sendBroadcast =
+                    subnetBroadcast != null &&
+                    !subnetBroadcast.Equals(IPAddress.Broadcast) &&
+                    (adapterSocket != null ||
+                     fallbackBroadcasts.Add(LocalRoutes.ToUInt32(subnetBroadcast)));
+
+                if (sendBroadcast)
+                {
+                    subnetTotal++;
+
+                    int n = await SendToAllAsync(
+                        sender,
+                        data,
+                        new List<IPAddress> { subnetBroadcast! },
+                        ex => lastSendError = ex);
+
+                    if (n < 0 && adapterSocket == null)
+                        return;     // 수신용 소켓이 닫힘 = Stop() 도중
+
+                    if (n > 0)
+                        subnetSent += n;
+                }
+
+
+                // -------------------------------------------------
+                // 3) 같은 망 IP 전부에 직접 전송
+                // -------------------------------------------------
+
+                List<IPAddress> targets =
+                    GetUnicastTargets(
+                        adapter,
+                        myAddresses,
+                        seenTargets);
+
+                if (targets.Count == 0)
+                    continue;
+
+                unicastTotal += targets.Count;
+
+                int sent = await SendToAllAsync(
+                    sender,
                     data,
                     targets,
                     ex => lastSendError = ex);
 
-            if (sent < 0)
-                return;     // Stop() 도중
+                if (sent < 0 && adapterSocket == null)
+                    return;     // Stop() 도중
+
+                if (sent > 0)
+                    unicastSent += sent;
+            }
+
 
             Console.WriteLine(
                 $"LAN PC 검색 요청 전송 " +
                 $"(Broadcast {(broadcastError == null ? "성공" : "실패")}, " +
-                $"망별 Broadcast {subnetSent}/{subnetBroadcasts.Count}, " +
-                $"직접 {sent}/{targets.Count})");
+                $"망별 Broadcast {subnetSent}/{subnetTotal}, " +
+                $"직접 {unicastSent}/{unicastTotal})");
 
 
             // -----------------------------------------------------
-            // 3) 결과 판단
+            // 결과 판단
             //
             // 한 곳이라도 보냈으면 성공으로 본다.
             // 전부 실패했을 때만 오류를 알린다. (연속 실패는 처음 한 번만)
@@ -298,7 +598,7 @@ namespace MultiPcKvm.Network.Discovery
             bool anySent =
                 broadcastError == null ||
                 subnetSent > 0 ||
-                sent > 0;
+                unicastSent > 0;
 
             if (anySent)
             {
@@ -323,7 +623,7 @@ namespace MultiPcKvm.Network.Discovery
         // ---------------------------------------------------------
         // 주소 목록에 하나씩 전송
         //
-        // 반환: 보낸 개수. Stop() 도중이면 -1.
+        // 반환: 보낸 개수. 소켓이 닫혔으면 -1.
         // 주소 하나 실패는 흔하다 (예: 경로 없음).
         // 하나씩 알리지 않고 마지막 오류만 onError 로 넘긴다.
         // ---------------------------------------------------------
@@ -363,244 +663,67 @@ namespace MultiPcKvm.Network.Discovery
 
 
         // ---------------------------------------------------------
-        // 내 PC 의 IPv4 망 목록
-        // ---------------------------------------------------------
-
-        // 한 어댑터에서 직접 훑는 범위의 최대 크기 (/24 = 254개)
-        private const int MinSweepPrefixLength = 24;
-
-        /// <summary>
-        /// 켜져 있는 IPv4 어댑터의 (내 IP, prefix 길이) 목록과
-        /// 내 IP 전체.
-        /// </summary>
-        private sealed class LocalNetworks
-        {
-            // 내 IP 들 (모든 어댑터)
-            public HashSet<uint> MyAddresses { get; } =
-                new HashSet<uint>();
-
-            // (내 IP, prefix 길이). 169.254.x.x 도 포함, 127.x 는 제외
-            public List<(uint Address, int PrefixLength)> Networks { get; } =
-                new List<(uint, int)>();
-        }
-
-        private static LocalNetworks GetLocalNetworks()
-        {
-            LocalNetworks result =
-                new LocalNetworks();
-
-            foreach (NetworkInterface nic in
-                     NetworkInterface.GetAllNetworkInterfaces())
-            {
-                if (nic.OperationalStatus != OperationalStatus.Up)
-                    continue;
-
-                if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
-                    nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel)
-                {
-                    continue;
-                }
-
-                IPInterfaceProperties properties;
-
-                try
-                {
-                    properties = nic.GetIPProperties();
-                }
-                catch (NetworkInformationException)
-                {
-                    continue;
-                }
-
-                foreach (UnicastIPAddressInformation info in
-                         properties.UnicastAddresses)
-                {
-                    if (info.Address.AddressFamily !=
-                        AddressFamily.InterNetwork)
-                    {
-                        continue;
-                    }
-
-                    uint address =
-                        ToUInt32(info.Address);
-
-                    result.MyAddresses.Add(address);
-
-                    if (IsLoopback(address))
-                        continue;
-
-                    result.Networks.Add(
-                        (address, GetPrefixLength(info)));
-                }
-            }
-
-            return result;
-        }
-
-
-        // ---------------------------------------------------------
-        // 망별 Broadcast 주소 목록
+        // 직접 전송할 IP 목록 계산 (어댑터 하나)
         // ---------------------------------------------------------
 
         /// <summary>
-        /// 어댑터마다 (내 IP | ~마스크) 를 만든다.
-        ///
-        /// 예: 192.168.0.12/24   → 192.168.0.255
-        ///     169.254.37.5/16   → 169.254.255.255  (랜선 직결)
-        ///
-        /// 여기서는 마스크를 /24 로 줄이지 않는다.
-        /// Broadcast 는 한 번만 보내면 되므로 망이 넓어도 괜찮고,
-        /// 줄이면 169.254 망에서 상대에게 도착하지 않는다.
-        /// </summary>
-        private static List<IPAddress> GetSubnetBroadcasts(
-            LocalNetworks local)
-        {
-            HashSet<uint> seen =
-                new HashSet<uint>();
-
-            List<IPAddress> result =
-                new List<IPAddress>();
-
-            foreach ((uint address, int prefixLength) in local.Networks)
-            {
-                // /31, /32 는 Broadcast 주소가 없다.
-                if (prefixLength < 1 || prefixLength > 30)
-                    continue;
-
-                uint mask =
-                    uint.MaxValue << (32 - prefixLength);
-
-                uint broadcast =
-                    address | ~mask;
-
-                // 255.255.255.255 는 1) 에서 이미 보냈다.
-                if (broadcast == uint.MaxValue)
-                    continue;
-
-                if (seen.Add(broadcast))
-                {
-                    result.Add(
-                        FromUInt32(broadcast));
-                }
-            }
-
-            return result;
-        }
-
-
-        // ---------------------------------------------------------
-        // 직접 전송할 IP 목록 계산
-        // ---------------------------------------------------------
-
-        /// <summary>
-        /// 켜져 있는 IPv4 어댑터마다 (내 IP + 서브넷 마스크)로
-        /// 같은 망의 호스트 IP 목록을 만든다.
+        /// 어댑터 주소 + 서브넷 마스크로 같은 망의 호스트 IP 목록을 만든다.
         ///
         /// - 내 IP, 127.x, 169.254.x 제외
         ///   (169.254 는 /16 이라 /24 로 줄이면 상대의 세 번째 자리를
         ///    거의 맞히지 못한다 → 망별 Broadcast 로 찾는다)
         /// - 마스크가 /24 보다 넓으면 (예: 255.255.0.0)
         ///   내 IP 기준 /24 만 사용 (65,000개씩 보내지 않도록)
-        /// - 망이 두 개(예: 와이파이 + 핫스팟)면 양쪽 모두 포함
+        /// - seen 에 이미 있는 주소는 다른 어댑터가 보냈으므로 제외
         /// </summary>
         private static List<IPAddress> GetUnicastTargets(
-            LocalNetworks local)
+            LocalAdapterAddress adapter,
+            HashSet<uint> myAddresses,
+            HashSet<uint> seen)
         {
-            // 망마다 호스트 IP 나열 (중복 제거)
-            HashSet<uint> seen =
-                new HashSet<uint>();
-
             List<IPAddress> targets =
                 new List<IPAddress>();
 
-            foreach ((uint address, int prefixLength) in local.Networks)
+            // 169.254.x.x 망은 직접 탐색하지 않는다.
+            if (IsExcluded(adapter.AddressValue))
+                return targets;
+
+            // /31, /32 는 같은 망에 다른 PC 가 없다.
+            if (adapter.PrefixLength > 30)
+                return targets;
+
+            // /24 보다 넓으면 /24 로 줄인다.
+            int effectivePrefix =
+                Math.Max(
+                    adapter.PrefixLength,
+                    MinSweepPrefixLength);
+
+            uint mask =
+                uint.MaxValue << (32 - effectivePrefix);
+
+            uint network =
+                adapter.AddressValue & mask;
+
+            uint broadcast =
+                network | ~mask;
+
+            // network 주소와 broadcast 주소는 제외
+            for (uint host = network + 1; host < broadcast; host++)
             {
-                // 169.254.x.x 망은 직접 탐색하지 않는다.
-                if (IsExcluded(address))
+                if (myAddresses.Contains(host))
                     continue;
 
-                // /31, /32 는 같은 망에 다른 PC 가 없다.
-                if (prefixLength > 30)
+                if (IsExcluded(host))
                     continue;
 
-                // /24 보다 넓으면 /24 로 줄인다.
-                int effectivePrefix =
-                    Math.Max(
-                        prefixLength,
-                        MinSweepPrefixLength);
+                if (!seen.Add(host))
+                    continue;
 
-                uint mask =
-                    uint.MaxValue << (32 - effectivePrefix);
-
-                uint network =
-                    address & mask;
-
-                uint broadcast =
-                    network | ~mask;
-
-                // network 주소와 broadcast 주소는 제외
-                for (uint host = network + 1; host < broadcast; host++)
-                {
-                    if (local.MyAddresses.Contains(host))
-                        continue;
-
-                    if (IsExcluded(host))
-                        continue;
-
-                    if (!seen.Add(host))
-                        continue;
-
-                    targets.Add(
-                        FromUInt32(host));
-                }
+                targets.Add(
+                    LocalRoutes.FromUInt32(host));
             }
 
             return targets;
-        }
-
-
-        // 어댑터의 prefix 길이 (/24 등)
-        //
-        // PrefixLength 를 못 읽는 환경이면 IPv4Mask 로 계산하고,
-        // 그것도 없으면 /24 로 본다.
-        private static int GetPrefixLength(
-            UnicastIPAddressInformation info)
-        {
-            try
-            {
-                int prefixLength = info.PrefixLength;
-
-                if (prefixLength > 0 &&
-                    prefixLength <= 32)
-                {
-                    return prefixLength;
-                }
-            }
-            catch (PlatformNotSupportedException)
-            {
-            }
-
-            IPAddress? mask = info.IPv4Mask;
-
-            if (mask == null ||
-                mask.Equals(IPAddress.Any))
-            {
-                return MinSweepPrefixLength;
-            }
-
-            uint maskValue =
-                ToUInt32(mask);
-
-            return System.Numerics.BitOperations.PopCount(
-                maskValue);
-        }
-
-
-        // 127.x.x.x (Loopback)
-        private static bool IsLoopback(
-            uint address)
-        {
-            return (byte)(address >> 24) == 127;
         }
 
 
@@ -621,51 +744,73 @@ namespace MultiPcKvm.Network.Discovery
         }
 
 
-        // IPAddress ↔ uint (네트워크 순서, 192.168.0.1 → 0xC0A80001)
-        private static uint ToUInt32(
-            IPAddress address)
-        {
-            byte[] bytes =
-                address.GetAddressBytes();
+        // ---------------------------------------------------------
+        // 수신
+        // ---------------------------------------------------------
 
-            return
-                ((uint)bytes[0] << 24) |
-                ((uint)bytes[1] << 16) |
-                ((uint)bytes[2] << 8) |
-                (uint)bytes[3];
+        // 수신용 소켓: 어느 어댑터로 들어왔는지(IP_PKTINFO)도 받는다.
+        private async ValueTask<Received> ReceiveOnListenSocketAsync(
+            UdpClient client,
+            CancellationToken cancellationToken)
+        {
+            byte[] buffer = new byte[2048];
+
+            SocketReceiveMessageFromResult result =
+                await client.Client.ReceiveMessageFromAsync(
+                    buffer,
+                    SocketFlags.None,
+                    new IPEndPoint(IPAddress.Any, 0),
+                    cancellationToken);
+
+            IPEndPoint remote =
+                (IPEndPoint)result.RemoteEndPoint;
+
+            LocalAdapterAddress? local =
+                FindLocalByInterface(
+                    result.PacketInformation.Interface,
+                    remote.Address);
+
+            return new Received(
+                buffer.AsSpan(0, result.ReceivedBytes).ToArray(),
+                remote,
+                local);
         }
 
-        private static IPAddress FromUInt32(
-            uint value)
+        // 어댑터별 소켓: 받은 어댑터 = 그 소켓의 어댑터
+        private static async ValueTask<Received> ReceiveOnAdapterSocketAsync(
+            AdapterSocket socket,
+            CancellationToken cancellationToken)
         {
-            return new IPAddress(
-                new[]
-                {
-                    (byte)(value >> 24),
-                    (byte)(value >> 16),
-                    (byte)(value >> 8),
-                    (byte)value
-                });
+            UdpReceiveResult result =
+                await socket.Client.ReceiveAsync(
+                    cancellationToken);
+
+            return new Received(
+                result.Buffer,
+                result.RemoteEndPoint,
+                socket.Info);
         }
 
 
         // ---------------------------------------------------------
-        // Discovery 메시지 수신
+        // Discovery 메시지 수신 루프 (소켓마다 하나)
         //
         // 패킷 하나 단위로 try/catch 한다.
         // → 오류가 나도 그 패킷만 버리고 루프는 계속 돈다.
         //
-        // 루프가 끝나는 경우는 Stop() 했을 때뿐이다.
+        // 루프가 끝나는 경우는 Stop() 했거나
+        // 어댑터가 사라져 그 소켓을 닫았을 때뿐이다.
         // ---------------------------------------------------------
-        private async Task ListenLoopAsync(
-            UdpClient client,
+        private async Task ReceiveLoopAsync(
+            Func<CancellationToken, ValueTask<Received>> receive,
+            string socketName,
             CancellationToken cancellationToken)
         {
             int consecutiveErrors = 0;
 
             while (!cancellationToken.IsCancellationRequested)
             {
-                UdpReceiveResult result;
+                Received received;
 
 
                 // -------------------------------------------------
@@ -674,20 +819,19 @@ namespace MultiPcKvm.Network.Discovery
 
                 try
                 {
-                    result =
-                        await client.ReceiveAsync(
-                            cancellationToken);
+                    received =
+                        await receive(cancellationToken);
 
                     consecutiveErrors = 0;
                 }
                 catch (OperationCanceledException)
                 {
-                    // Stop() → 정상 종료
+                    // Stop() / 어댑터 소켓 닫힘 → 정상 종료
                     break;
                 }
                 catch (ObjectDisposedException)
                 {
-                    // Stop() 에서 소켓을 닫음 → 정상 종료
+                    // 소켓을 닫음 → 정상 종료
                     break;
                 }
                 catch (Exception ex)
@@ -698,7 +842,7 @@ namespace MultiPcKvm.Network.Discovery
                     consecutiveErrors++;
 
                     Console.WriteLine(
-                        $"Discovery 수신 오류: {ex.Message}");
+                        $"Discovery 수신 오류 ({socketName}): {ex.Message}");
 
                     // 같은 오류가 연속으로 나면 처음 한 번만 알린다.
                     if (consecutiveErrors == 1)
@@ -737,12 +881,11 @@ namespace MultiPcKvm.Network.Discovery
                 try
                 {
                     await HandlePacketAsync(
-                        client,
-                        result);
+                        received);
                 }
                 catch (ObjectDisposedException)
                 {
-                    break;
+                    // 대답하려던 소켓이 방금 닫힘. 이 패킷만 버린다.
                 }
                 catch (Exception ex)
                 {
@@ -762,12 +905,11 @@ namespace MultiPcKvm.Network.Discovery
         // 받은 패킷 하나 처리
         // ---------------------------------------------------------
         private async Task HandlePacketAsync(
-            UdpClient client,
-            UdpReceiveResult result)
+            Received received)
         {
             string message =
                 Encoding.UTF8.GetString(
-                    result.Buffer);
+                    received.Buffer);
 
             string[] parts =
                 message.Split('|');
@@ -780,9 +922,8 @@ namespace MultiPcKvm.Network.Discovery
             if (parts[0] == "DISCOVER")
             {
                 await HandleDiscoveryRequestAsync(
-                    client,
                     parts,
-                    result.RemoteEndPoint);
+                    received);
             }
 
 
@@ -791,18 +932,20 @@ namespace MultiPcKvm.Network.Discovery
             {
                 HandleDiscoveryResponse(
                     parts,
-                    result.RemoteEndPoint);
+                    received);
             }
         }
 
 
         // ---------------------------------------------------------
         // 검색 요청을 받으면 응답한다.
+        //
+        // 요청이 들어온 어댑터의 소켓으로 대답한다.
+        // → 169.254 어댑터가 여럿이어도 대답이 들어온 어댑터로 나간다.
         // ---------------------------------------------------------
         private async Task HandleDiscoveryRequestAsync(
-            UdpClient client,
             string[] parts,
-            IPEndPoint remoteEndPoint)
+            Received received)
         {
             if (parts.Length < 4)
                 return;
@@ -815,18 +958,34 @@ namespace MultiPcKvm.Network.Discovery
                 return;
 
 
+            // 이 상대는 이 어댑터로 들어온다 → TCP/UDP 도 이 어댑터로
+            if (received.Local != null)
+            {
+                LocalRoutes.Remember(
+                    received.Remote.Address,
+                    received.Local);
+            }
+
+
+            UdpClient? sender =
+                GetAdapterSocket(received.Local)?.Client
+                ?? _udpClient;
+
+            if (sender == null)
+                return;
+
             string response =
                 $"RESPONSE|{_deviceId}|{Environment.MachineName}|{_tcpPort}";
 
             byte[] data =
                 Encoding.UTF8.GetBytes(response);
 
-            // 전송 실패는 HandlePacketAsync 바깥의
+            // 전송 실패는 ReceiveLoopAsync 의
             // 패킷 단위 try/catch 에서 처리한다.
-            await client.SendAsync(
+            await sender.SendAsync(
                 data,
                 data.Length,
-                remoteEndPoint);
+                received.Remote);
         }
 
 
@@ -835,7 +994,7 @@ namespace MultiPcKvm.Network.Discovery
         // ---------------------------------------------------------
         private void HandleDiscoveryResponse(
             string[] parts,
-            IPEndPoint remoteEndPoint)
+            Received received)
         {
             if (parts.Length < 4)
                 return;
@@ -866,18 +1025,28 @@ namespace MultiPcKvm.Network.Discovery
             }
 
 
+            // 이 상대는 이 어댑터로 들어온다 → TCP/UDP 도 이 어댑터로
+            if (received.Local != null)
+            {
+                LocalRoutes.Remember(
+                    received.Remote.Address,
+                    received.Local);
+            }
+
+
             DiscoveredPc pc = new DiscoveredPc
             {
                 DeviceId = deviceId,
                 ComputerName = computerName,
-                IpAddress = remoteEndPoint.Address.ToString(),
-                TcpPort = tcpPort
+                IpAddress = received.Remote.Address.ToString(),
+                TcpPort = tcpPort,
+                LocalAddress = received.Local?.Address.ToString() ?? string.Empty
             };
 
 
             Console.WriteLine(
                 $"PC 발견: {pc.ComputerName} " +
-                $"({pc.IpAddress}:{pc.TcpPort})");
+                $"({pc.IpAddress}:{pc.TcpPort}, 내 어댑터 {(pc.LocalAddress == "" ? "?" : pc.LocalAddress)})");
 
 
             PcDiscovered?.Invoke(pc);
@@ -913,6 +1082,14 @@ namespace MultiPcKvm.Network.Discovery
         // ---------------------------------------------------------
         public void Stop()
         {
+            List<AdapterSocket> sockets;
+
+            lock (_adapterLock)
+            {
+                sockets = _adapterSockets.Values.ToList();
+                _adapterSockets.Clear();
+            }
+
             try
             {
                 _cts?.Cancel();
@@ -928,6 +1105,9 @@ namespace MultiPcKvm.Network.Discovery
             finally
             {
                 _udpClient = null;
+
+                foreach (AdapterSocket socket in sockets)
+                    socket.Close();
 
                 _cts?.Dispose();
                 _cts = null;
@@ -948,5 +1128,15 @@ namespace MultiPcKvm.Network.Discovery
             string.Empty;
 
         public int TcpPort { get; set; }
+
+        /// <summary>
+        /// 이 PC 의 대답을 받은 "내" 어댑터 주소 (모르면 빈 문자열).
+        ///
+        /// 169.254 어댑터가 여럿일 때 어느 어댑터로 연결해야 하는지 알려준다.
+        /// TcpTransport / UdpTransport 는 LocalRoutes 로 이 정보를 자동으로 쓰므로
+        /// 화면 쪽에서 따로 넘길 필요는 없다.
+        /// </summary>
+        public string LocalAddress { get; set; } =
+            string.Empty;
     }
 }

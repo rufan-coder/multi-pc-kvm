@@ -1,5 +1,6 @@
 ﻿using MultiPcKvm.Common;
 using MultiPcKvm.Network.Configuration;
+using MultiPcKvm.Network.Discovery;
 using System;
 using System.IO;
 using System.Net;
@@ -287,7 +288,33 @@ namespace MultiPcKvm.Network.Transport
 
             try
             {
-                client = new TcpClient();
+                // -------------------------------------------------
+                // 나갈 어댑터 지정
+                //
+                // 상대와 같은 망인 내 어댑터가 2개 이상일 때만
+                // (예: 랜선 169.254.x.x + Npcap Loopback 169.254.x.x)
+                // 검색 때 상대가 들어온 어댑터 주소로 Bind 한다.
+                // 그 외에는 지금처럼 Windows 가 고른다.
+                // -------------------------------------------------
+
+                IPAddress.TryParse(ip, out IPAddress? remoteAddress);
+
+                IPAddress? localAddress =
+                    LocalRoutes.ResolveLocalAddress(remoteAddress);
+
+                if (localAddress != null)
+                {
+                    client = new TcpClient(
+                        new IPEndPoint(localAddress, 0));
+
+                    Console.WriteLine(
+                        $"TCP 연결 어댑터 지정: {localAddress} → {ip}");
+                }
+                else
+                {
+                    client = new TcpClient();
+                }
+
                 client.NoDelay = true;
 
 

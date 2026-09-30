@@ -1,5 +1,6 @@
 ﻿using MultiPcKvm.Common;
 using MultiPcKvm.Network.Configuration;
+using MultiPcKvm.Network.Discovery;
 using System;
 using System.Buffers.Binary;
 using System.Net;
@@ -266,6 +267,9 @@ namespace MultiPcKvm.Network.Transport
 
                 _hasRemoteEndPoint = true;
 
+                // 상대가 바뀌었으니 나갈 어댑터도 다시 정한다.
+                ApplyOutgoingInterface();
+
                 // 새로운 상대를 지정했으므로
                 // 수신 Sequence를 새로 시작한다.
                 _hasReceivedSequence = false;
@@ -347,6 +351,8 @@ namespace MultiPcKvm.Network.Transport
 
             ConfigureSocket();
 
+            ApplyOutgoingInterface();
+
             StartStatisticsTimer();
 
             StartReceiveLoopIfNeeded();
@@ -356,6 +362,66 @@ namespace MultiPcKvm.Network.Transport
         // =========================================================
         // Windows UDP 설정
         // =========================================================
+
+        // =========================================================
+        // 나갈 어댑터 지정 (IP_UNICAST_IF)
+        // =========================================================
+
+        // Windows: IP_UNICAST_IF
+        private const int IpUnicastIf = 31;
+
+        /// <summary>
+        /// 상대와 같은 망인 내 어댑터가 2개 이상이면
+        /// (예: 랜선 169.254.x.x + Npcap Loopback 169.254.x.x)
+        /// 검색 때 상대가 들어온 어댑터로만 보내도록 지정한다.
+        ///
+        /// 소켓을 다시 Bind 하지 않고 IP_UNICAST_IF 를 쓰는 이유:
+        ///   받는 쪽(IsExpectedRemote)이 출발 포트까지 확인하므로
+        ///   보내는 포트가 지금과 같아야 한다.
+        ///
+        /// 지정할 필요가 없으면 0 으로 되돌린다. (Windows 가 고름 = 지금과 같음)
+        /// </summary>
+        private void ApplyOutgoingInterface()
+        {
+            UdpClient? client = _udpClient;
+
+            if (client == null ||
+                !OperatingSystem.IsWindows())
+            {
+                return;
+            }
+
+            int interfaceIndex = 0;
+
+            if (_remoteEndPoint != null &&
+                LocalRoutes.TryResolve(
+                    _remoteEndPoint.Address,
+                    out LocalAdapterAddress? local) &&
+                local != null)
+            {
+                interfaceIndex = local.InterfaceIndex;
+            }
+
+            try
+            {
+                // IPv4 는 어댑터 번호를 네트워크 바이트 순서로 넘겨야 한다.
+                client.Client.SetSocketOption(
+                    SocketOptionLevel.IP,
+                    (SocketOptionName)IpUnicastIf,
+                    IPAddress.HostToNetworkOrder(interfaceIndex));
+
+                if (interfaceIndex != 0)
+                {
+                    Console.WriteLine(
+                        $"UDP 보내기 어댑터 지정: #{interfaceIndex} → {_remoteEndPoint}");
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine(
+                    $"UDP 어댑터 지정 실패: {ex.Message}");
+            }
+        }
 
         private void ConfigureSocket()
         {
