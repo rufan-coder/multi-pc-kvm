@@ -198,6 +198,31 @@
                 <!-- 서로 조종 체크박스는 뺐다.
                      한쪽이 조종하는 동안 반대쪽은 연결할 수 없다. (한 방향만) -->
 
+                <!-- 방화벽 상태 + [방화벽 허용] 버튼
+                     버튼은 "규칙 없음" 이나 "차단" 일 때만 누를 수 있다. (코드: CheckFirewallAsync)
+                     처음에는 확인이 끝나기 전이라 잠가 둔다. -->
+                <Grid Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <TextBlock x:Name="FirewallText"
+                               Style="{StaticResource Dim}"
+                               Text="방화벽: 확인 중..."
+                               TextWrapping="Wrap"
+                               VerticalAlignment="Center" />
+
+                    <Button x:Name="FirewallButton" Grid.Column="1"
+                            Content="방화벽 허용"
+                            IsEnabled="False"
+                            Click="FirewallButton_Click"
+                            Padding="10,4" Margin="8,0,0,0"
+                            VerticalAlignment="Center" />
+                </Grid>
+
+                <Separator Margin="0,0,0,8" />
+
                 <TextBlock x:Name="HintText" TextWrapping="Wrap"
                            Style="{StaticResource Dim}"
                            Text="연결할 기기의 [연결] 을 누르세요." />

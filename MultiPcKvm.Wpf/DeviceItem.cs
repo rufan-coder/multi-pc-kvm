@@ -25,6 +25,14 @@ namespace MultiPcKvm.Wpf
         // 일정 시간 지나면 목록에서 지운다 (PC 가 꺼졌을 수 있으므로)
         public DateTime LastSeen { get; set; } = DateTime.Now;
 
+        // 지금 쓰는 IP(IpAddress)로 마지막 대답이 온 시각.
+        //
+        // LastSeen 과 다른 점: LastSeen 은 "어느 주소로든" 대답이 오면 갱신되고,
+        // 이건 "지금 쓰는 주소" 로 온 대답일 때만 갱신된다.
+        // 같은 기기가 랜선·와이파이 두 주소로 대답할 때, 지금 주소가 아직 살아 있는지
+        // 판단하는 데 쓴다. (MainWindow.ChooseAddress)
+        public DateTime IpLastSeen { get; set; } = DateTime.MinValue;
+
 
         private string _name = "";
         public string Name

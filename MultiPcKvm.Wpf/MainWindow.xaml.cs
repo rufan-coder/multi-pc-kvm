@@ -139,6 +139,10 @@ namespace MultiPcKvm.Wpf
 
             OpenStore();
 
+            // 방화벽이 우리 포트를 막고 있는지 확인한다. (화면 아래 "방화벽: ..." 줄)
+            // 규칙을 수백 개 읽느라 시간이 걸릴 수 있어서 기다리지 않고 따로 돌린다.
+            _ = CheckFirewallAsync();
+
             try
             {
                 _discovery = new LanDiscovery();
@@ -213,26 +217,35 @@ namespace MultiPcKvm.Wpf
 
             if (found != null)
             {
+                bool wasOffline = !found.IsOnline;
+                string oldIp = found.IpAddress;
+
+                // 이번 대답의 주소를 쓸지, 지금 주소를 계속 쓸지 고른다.
+                // (같은 기기가 랜선·와이파이 두 주소로 대답하는 경우. 아래 ChooseAddress)
+                string ip = ChooseAddress(found, pc.IpAddress, wasOffline);
+
                 // 이름이나 IP 가 바뀌었는지 덮어쓰기 전에 확인해둔다.
                 bool changed = found.Name != pc.ComputerName ||
-                               found.IpAddress != pc.IpAddress;
+                               oldIp != ip;
 
                 // 새 ID 로 갈아끼운다.
                 // 새 항목을 만드는 게 아니라 같은 항목을 고치는 것이라,
                 // 이 항목을 붙잡고 있는 연결(_peerItem, _connectedItem)도 그대로 유지된다.
-                bool wasOffline = !found.IsOnline;
-                string oldIp = found.IpAddress;
-
                 found.DeviceId = pc.DeviceId;
                 found.Name = pc.ComputerName;
-                found.IpAddress = pc.IpAddress;
+                found.IpAddress = ip;
                 found.TcpPort = pc.TcpPort;
                 found.LastSeen = DateTime.Now;
                 found.IsOnline = true;
 
+                // 지금 쓰는 주소로 대답이 왔으면 "살아 있음" 시각을 갱신한다.
+                if (ip == pc.IpAddress)
+                    found.IpLastSeen = DateTime.Now;
+
                 DiagLog.Write($"대답 받음 | {pc.ComputerName} {pc.IpAddress} {pc.DeviceId}" +
                               (wasOffline ? " | 오프라인 → 온라인" : "") +
-                              (oldIp != pc.IpAddress ? $" | IP 바뀜 {oldIp} → {pc.IpAddress}" : ""));
+                              (oldIp != ip ? $" | IP 바뀜 {oldIp} → {ip}" : "") +
+                              (ip != pc.IpAddress ? $" | 지금 주소 {ip} 유지" : ""));
 
                 // ★ 상대 IP 가 바뀌었는데, 연결 준비(대기 상태)가 옛 IP 로 되어 있으면 새로 만든다.
                 //
@@ -272,6 +285,7 @@ namespace MultiPcKvm.Wpf
                 IpAddress = pc.IpAddress,
                 TcpPort = pc.TcpPort,
                 LastSeen = DateTime.Now,
+                IpLastSeen = DateTime.Now,
                 StatusText = pc.IpAddress
             };
 
@@ -282,6 +296,135 @@ namespace MultiPcKvm.Wpf
             // 첫 기기를 찾았으면 대기 상태로 들어간다.
             // 이래야 상대가 연결해 왔을 때 받아줄 수 있다.
             EnsureStandby(item);
+        }
+
+
+        // ── 같은 기기가 여러 주소로 대답할 때 ─────────────────
+        //
+        // 검색은 켜져 있는 네트워크마다 따로 외친다. (랜선 직결 지원)
+        // 그래서 두 PC 가 같은 와이파이에 붙은 채 랜선까지 꽂혀 있으면
+        // 상대가 랜선 주소(169.254.x.x)와 와이파이 주소로 두 번 대답한다.
+        //
+        // 대답이 올 때마다 주소를 바꾸면 3초마다 왔다 갔다 하고,
+        // 연결을 누르는 순간 느린 와이파이 쪽으로 잡힐 수 있다.
+        //
+        // 규칙:
+        //   1. 더 좋은 경로면 바로 바꾼다.        (유선 > 무선 > 가상·알 수 없음)
+        //   2. 같거나 나쁜 경로면, 지금 주소가 10초 넘게 대답이 없을 때만 바꾼다.
+        //      (랜선을 뽑으면 10초 뒤 와이파이로 넘어간다)
+        //   3. 꺼져 있다가 다시 잡힌 기기는 새 주소를 그대로 쓴다.
+        //      (저장된 주소는 옛날 값이라 믿을 수 없다)
+
+        private string ChooseAddress(DeviceItem item, string answeredIp, bool wasOffline)
+        {
+            string current = item.IpAddress;
+
+            if (answeredIp == current || string.IsNullOrEmpty(current) || wasOffline)
+                return answeredIp;
+
+            int newRank = PathRank(answeredIp);
+            int currentRank = PathRank(current);
+
+            if (newRank > currentRank)
+            {
+                DiagLog.Write($"경로 바꿈 | {item.Name} {current}({RankName(currentRank)}) → {answeredIp}({RankName(newRank)}) | 더 좋은 경로");
+                return answeredIp;
+            }
+
+            bool currentAlive = (DateTime.Now - item.IpLastSeen).TotalSeconds < 10;
+
+            if (!currentAlive)
+            {
+                DiagLog.Write($"경로 바꿈 | {item.Name} {current} → {answeredIp} | 지금 주소가 10초 넘게 대답 없음");
+                return answeredIp;
+            }
+
+            return current;
+        }
+
+        // 상대 주소가 내 PC 의 어느 어댑터 쪽 망에 있는지 보고 경로의 좋고 나쁨을 매긴다.
+        //   2 = 유선 (랜선)
+        //   1 = 무선 (와이파이)
+        //   0 = 가상 어댑터(VPN, Hyper-V, VMware 등) 또는 알 수 없음
+        //
+        // 주소가 바뀔 때만 불리므로(3초마다 전부가 아니라) 어댑터를 매번 읽어도 부담이 없다.
+        private static int PathRank(string ip)
+        {
+            if (!System.Net.IPAddress.TryParse(ip, out System.Net.IPAddress? peer) ||
+                peer.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+            {
+                return 0;
+            }
+
+            uint p = ToUInt32(peer);
+
+            try
+            {
+                foreach (var nic in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (nic.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up)
+                        continue;
+
+                    foreach (var ua in nic.GetIPProperties().UnicastAddresses)
+                    {
+                        if (ua.Address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+                            continue;
+
+                        int prefix = ua.PrefixLength;
+
+                        if (prefix < 1 || prefix > 32)
+                            continue;
+
+                        uint mask = uint.MaxValue << (32 - prefix);
+
+                        // 상대 주소가 이 어댑터의 망 안에 있으면 이 어댑터로 가는 경로다.
+                        if ((ToUInt32(ua.Address) & mask) == (p & mask))
+                            return RankOf(nic);
+                    }
+                }
+            }
+            catch
+            {
+                // 어댑터 정보를 못 읽으면 판단하지 않는다.
+            }
+
+            return 0;
+        }
+
+        private static int RankOf(System.Net.NetworkInformation.NetworkInterface nic)
+        {
+            // 이름이나 설명에 가상 어댑터 표시가 있으면 종류와 상관없이 가장 낮게 본다.
+            // Hyper-V 같은 가상 어댑터는 종류가 "Ethernet" 으로 나와서 유선으로 오해하기 쉽다.
+            string text = (nic.Name + " " + nic.Description).ToLowerInvariant();
+
+            if (text.Contains("virtual") || text.Contains("hyper-v") || text.Contains("vmware") ||
+                text.Contains("virtualbox") || text.Contains("vpn") || text.Contains("loopback"))
+            {
+                return 0;
+            }
+
+            return nic.NetworkInterfaceType switch
+            {
+                System.Net.NetworkInformation.NetworkInterfaceType.Ethernet => 2,
+                System.Net.NetworkInformation.NetworkInterfaceType.GigabitEthernet => 2,
+                System.Net.NetworkInformation.NetworkInterfaceType.FastEthernetT => 2,
+                System.Net.NetworkInformation.NetworkInterfaceType.FastEthernetFx => 2,
+                System.Net.NetworkInformation.NetworkInterfaceType.Wireless80211 => 1,
+                _ => 0,
+            };
+        }
+
+        private static string RankName(int rank) => rank switch
+        {
+            2 => "유선",
+            1 => "무선",
+            _ => "기타",
+        };
+
+        private static uint ToUInt32(System.Net.IPAddress address)
+        {
+            byte[] b = address.GetAddressBytes();
+            return ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
         }
 
 
@@ -899,10 +1042,23 @@ namespace MultiPcKvm.Wpf
                 if (_session == null && _peer?.IsTcpConnected == true)
                     _ = SendMyScreenInfoAsync();
             }
+
+            // 8) 방화벽 상태를 1분마다 다시 확인한다.
+            //
+            //    와이파이 → 핫스팟처럼 네트워크를 바꾸면 네트워크 종류(개인/공용)가 바뀌어서
+            //    아까는 허용이던 게 지금은 막힐 수 있다. 프로그램을 다시 켜지 않아도 알 수 있게 한다.
+            _firewallCount++;
+
+            if (_firewallCount >= 200)      // 0.3초 × 200 = 60초
+            {
+                _firewallCount = 0;
+                _ = CheckFirewallAsync();
+            }
         }
 
         private int _rediscoverCount;
         private int _screenInfoCount;
+        private int _firewallCount;
 
         // 지금 돌고 있는 검색. 끝나기 전에는 다음 검색을 시작하지 않는다.
         private Task? _discoverTask;
@@ -1369,6 +1525,88 @@ namespace MultiPcKvm.Wpf
             _timer.Stop();
             TearDownPeer();
             _discovery?.Stop();
+        }
+
+        // ── 방화벽 ────────────────────────────────────────────
+        //
+        //  [방화벽 허용] 버튼은 "규칙 없음" 이나 "차단" 일 때만 누를 수 있다.
+        //  이미 허용돼 있으면 버튼을 잠근다. (눌러도 할 일이 없으므로)
+        //  확인하지 못했을 때(Unknown)도 잠근다. 원인을 모르는데 규칙을 건드리지 않는다.
+
+        // 확인이 겹쳐 돌지 않게 한다. (1분 주기 확인과 버튼 뒤 확인이 동시에 도는 경우)
+        private bool _firewallChecking;
+
+        // [방화벽 허용] 을 눌러서 설정하는 중인가. 이 동안에는 버튼을 다시 열지 않는다.
+        private bool _firewallFixing;
+
+        private async Task CheckFirewallAsync()
+        {
+            // 설정하는 중에는 1분 확인을 건너뛴다. (설정이 끝나면 버튼 쪽에서 다시 확인한다)
+            if (_firewallChecking || _firewallFixing)
+                return;
+
+            _firewallChecking = true;
+
+            try
+            {
+                string detail = "";
+
+                // 방화벽 규칙 읽기는 느릴 수 있어서 화면 스레드 밖에서 한다.
+                // (화면 스레드에서 하면 그동안 창이 멈춘다)
+                FirewallStatus status = await Task.Run(() => FirewallHelper.Check(out detail));
+
+                DiagLog.Write("방화벽 확인 | " + detail);
+
+                // 확인하는 사이에 [방화벽 허용] 을 눌렀으면, 설정 중 문구를 덮어쓰지 않는다.
+                if (_firewallFixing)
+                    return;
+
+                FirewallText.Text = status switch
+                {
+                    FirewallStatus.Allowed => "방화벽: 허용됨",
+                    FirewallStatus.Missing => "방화벽: 허용 규칙 없음 → 다른 PC 가 이 PC 를 못 찾을 수 있습니다",
+                    FirewallStatus.Blocked => "방화벽: 차단됨 → 다른 PC 가 이 PC 를 못 찾습니다",
+                    _                      => "방화벽: 확인하지 못했습니다",
+                };
+
+                // 규칙이 없거나 막혀 있을 때만 버튼을 누를 수 있다.
+                FirewallButton.IsEnabled =
+                    status == FirewallStatus.Missing || status == FirewallStatus.Blocked;
+            }
+            finally
+            {
+                _firewallChecking = false;
+            }
+        }
+
+        private async void FirewallButton_Click(object sender, RoutedEventArgs e)
+        {
+            // 두 번 누르지 못하게 먼저 잠근다.
+            _firewallFixing = true;
+            FirewallButton.IsEnabled = false;
+            FirewallText.Text = "방화벽: 설정 중... Windows 확인 창에서 [예] 를 눌러주세요";
+
+            bool cancelled = false;
+            string error = "";
+
+            // 관리자 권한 창(Windows 확인 창)이 떠 있는 동안 기다리므로 화면 스레드 밖에서 한다.
+            bool ok = await Task.Run(() => FirewallHelper.Fix(out cancelled, out error));
+
+            DiagLog.Write($"방화벽 허용 시도 | {(ok ? "완료" : cancelled ? "사용자가 취소" : "실패: " + error)}");
+
+            if (cancelled)
+                ShowHint("방화벽 설정을 취소했습니다. 다시 하려면 [방화벽 허용] 을 누르세요.", 6);
+            else if (!ok)
+                ShowHint("방화벽 설정 실패: " + error, 8);
+
+            _firewallFixing = false;
+
+            // 실제로 열렸는지는 다시 읽어서 확인한다. (여기서 버튼 상태도 다시 정해진다)
+            // 1분 확인이 막 돌고 있으면 건너뛰어지므로, 끝날 때까지 기다렸다가 확인한다.
+            while (_firewallChecking)
+                await Task.Delay(100);
+
+            await CheckFirewallAsync();
         }
 
         // 안내 문구를 몇 초간 붙잡아둔다.
