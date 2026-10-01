@@ -27,6 +27,8 @@ namespace MultiPcKvm.Wpf
     //    MainWindow.Connection.cs      연결 · 끊기 · 다시 잇기 · 자동 연결
     //    MainWindow.Settings.cs        설정 · 트레이 · 종료 · 관리자 권한
     //    MainWindow.Firewall.cs        방화벽
+    //    MainWindow.ScreenView.cs      화면 보기 (상대 화면 보면서 조종)
+    //    MainWindow.FileTransfer.cs    파일 보내기 · 받기 (화면 보기 창의 버튼)
     //    DiagLog.cs                    진단 기록 (kvm-log.txt)
     //
     //  나눌 때 코드는 옮기기만 하고 한 줄도 바꾸지 않았다.
@@ -181,6 +183,12 @@ namespace MultiPcKvm.Wpf
             // 설정(자동 실행·트레이·마지막 연결 기기)을 읽어 화면 체크박스에 반영한다.
             LoadSettings();
 
+            // 화면 보내기 준비. (영상 기능이 있을 때만. 나를 조종 중인 PC 가 요청하면 보낸다)
+            StartScreenSharing();
+
+            // 파일 받기 준비. (파일 전송 기능이 있을 때만. 조종 관계인 상대가 보낸 파일만 받는다)
+            StartFileTransfer();
+
             // 방화벽이 우리 포트를 막고 있는지 확인한다. (화면 아래 "방화벽: ..." 줄)
             // 규칙을 수백 개 읽느라 시간이 걸릴 수 있어서 기다리지 않고 따로 돌린다.
             _ = CheckFirewallAsync();
@@ -239,6 +247,9 @@ namespace MultiPcKvm.Wpf
             // 0) 지금 연결이 살아 있는가. (내가 조종 중이든, 조종당하는 중이든)
             //    이 동안에는 검색을 쉰다. 아래 6) 에 이유를 적어뒀다.
             bool linkBusy = IsLinkBusy();
+
+            // 파일을 보내는 도중 연결이 끊겼으면 보내기를 멈춘다. (MainWindow.FileTransfer.cs)
+            CheckFileSendLink();
 
             // 1) 한동안 응답이 없는 기기는 목록에서 지운다.
             //    PC 가 꺼졌거나 프로그램을 닫았을 수 있다.

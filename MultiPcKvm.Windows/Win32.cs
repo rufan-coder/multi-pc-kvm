@@ -138,6 +138,8 @@ namespace MultiPcKvm.Windows
         public const uint MOUSEEVENTF_RIGHTUP    = 0x0010;   // 오른쪽 뗌
         public const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;   // 가운데(휠) 누름
         public const uint MOUSEEVENTF_MIDDLEUP   = 0x0040;   // 가운데(휠) 뗌
+        public const uint MOUSEEVENTF_WHEEL      = 0x0800;   // 세로 휠 (mouseData 에 굴린 양)
+        public const uint MOUSEEVENTF_HWHEEL     = 0x1000;   // 가로 휠 (mouseData 에 굴린 양)
 
         // 키보드
         //
@@ -230,6 +232,8 @@ namespace MultiPcKvm.Windows
         public const int WM_RBUTTONUP   = 0x0205;   // 오른쪽 뗌
         public const int WM_MBUTTONDOWN = 0x0207;   // 가운데 눌림
         public const int WM_MBUTTONUP   = 0x0208;   // 가운데 뗌
+        public const int WM_MOUSEWHEEL  = 0x020A;   // 세로 휠 (mouseData 위쪽 16비트에 굴린 양)
+        public const int WM_MOUSEHWHEEL = 0x020E;   // 가로 휠 (마찬가지)
 
         // 마우스 후킹에서 lParam 이 가리키는 곳에 들어있는 정보
         [StructLayout(LayoutKind.Sequential)]

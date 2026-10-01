@@ -333,6 +333,15 @@ namespace MultiPcKvm.App
             if (next != CursorLocation.Local)
                 return;
 
+            ReleaseRemotePressed();
+        }
+
+        // 상대에 눌러놓은 키·버튼을 전부 뗀다.
+        //
+        // 커서가 내 PC 로 돌아올 때, 그리고 화면 보기 창에서 다른 창으로 옮길 때 부른다.
+        // (화면 보기 창에서는 키가 커서 위치와 상관없이 상대에게 가므로, 창을 떠날 때 떼 줘야 한다)
+        public void ReleaseRemotePressed()
+        {
             List<int> keys;
             List<int> buttons;
 
@@ -396,7 +405,8 @@ namespace MultiPcKvm.App
         {
             try
             {
-                await _peer.SendAsync(message);
+                // 휠은 잠깐 우회해서 보낸다. (PeerSend.cs 설명 참고)
+                await PeerSend.SendAsync(_peer, message);
             }
             catch (Exception ex)
             {
@@ -458,7 +468,8 @@ namespace MultiPcKvm.App
                 case MessageType.HelloIdLow:
                 case MessageType.PairTokenRequest:
                 case MessageType.PairTokenGrant:
-                    // 짝 맺기(코드·열쇠 확인)는 창 쪽에서 처리한다.
+                case MessageType.FileRequest:
+                    // 짝 맺기(코드·열쇠 확인)와 파일 받기 요청은 창 쪽에서 처리한다.
                     //
                     // 여기서 안 걸러주면 아래 default 로 떨어져서
                     // 코드 숫자가 키 번호로 둔갑해 실제로 눌려버린다.

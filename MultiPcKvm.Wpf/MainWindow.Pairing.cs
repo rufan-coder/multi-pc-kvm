@@ -216,6 +216,14 @@ namespace MultiPcKvm.Wpf
                     }
                     return;
 
+                case MessageType.FileRequest:
+                    // 조종하는 PC 가 화면 보기 창의 [파일 받기] 를 눌렀다.
+                    // 내 화면에 "보낼 파일 고르기" 창을 띄운다. (MainWindow.FileTransfer.cs)
+                    // 코드(또는 열쇠)를 통과한 상대일 때만. 입력으로 실행하지 않고 여기서 끝낸다.
+                    if (_incomingPaired)
+                        Dispatcher.InvokeAsync(() => _ = HandleFileRequestAsync());
+                    return;
+
                 default:
                     // 코드를 통과해서 조종이 허락된 동안에만 입력을 실행한다.
                     //

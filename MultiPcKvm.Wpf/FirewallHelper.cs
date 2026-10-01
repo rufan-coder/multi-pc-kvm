@@ -20,12 +20,14 @@ namespace MultiPcKvm.Wpf
     //    UDP 45001  기기 검색
     //    UDP 45000  마우스 이동
     //    TCP 45000  연결 (키보드·클릭·코드 확인)
+    //    UDP·TCP 45002  화면 보기 (영상. 어느 쪽을 쓸지는 영상 쪽이 정해서 둘 다 연다)
+    //    TCP 45003  파일 보내기·받기
     //
     //  확인은 관리자 권한 없이 된다. 여는 것만 관리자 권한이 필요하다.
     // ─────────────────────────────────────────────────────────────
     public enum FirewallStatus
     {
-        Allowed,    // 지금 네트워크에서 세 포트가 모두 들어올 수 있음
+        Allowed,    // 지금 네트워크에서 필요한 포트가 모두 들어올 수 있음
         Missing,    // 허용 규칙이 없음 (조용히 막힘)
         Blocked,    // 차단 규칙이 있음 (허용 규칙이 있어도 차단이 이긴다)
         Unknown,    // 확인하지 못함 (방화벽 정보를 못 읽음)
@@ -60,6 +62,13 @@ namespace MultiPcKvm.Wpf
             (ProtoUdp, Constants.DiscoveryPort),
             (ProtoUdp, Constants.InputPort),
             (ProtoTcp, Constants.InputPort),
+
+            // 화면 보기(영상). TCP·UDP 중 어느 쪽을 쓸지는 영상 쪽이 정하므로 둘 다 연다.
+            (ProtoUdp, Constants.VideoPort),
+            (ProtoTcp, Constants.VideoPort),
+
+            // 파일 보내기·받기
+            (ProtoTcp, Constants.FileTransferPort),
         };
 
 
@@ -191,7 +200,7 @@ namespace MultiPcKvm.Wpf
                 }
             }
 
-            why = "세 포트 모두 허용";
+            why = "필요한 포트 모두 허용";
             return FirewallStatus.Allowed;
         }
 
@@ -298,8 +307,8 @@ $ErrorActionPreference = 'SilentlyContinue'
 Get-NetFirewallApplicationFilter -Program '{exe}' | Get-NetFirewallRule |
     Where-Object {{ $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' }} | Remove-NetFirewallRule
 Remove-NetFirewallRule -DisplayName '{UdpRuleName}','{TcpRuleName}'
-New-NetFirewallRule -DisplayName '{UdpRuleName}' -Direction Inbound -Protocol UDP -LocalPort {Constants.InputPort},{Constants.DiscoveryPort} -RemoteAddress LocalSubnet -Action Allow -Profile Any | Out-Null
-New-NetFirewallRule -DisplayName '{TcpRuleName}' -Direction Inbound -Protocol TCP -LocalPort {Constants.InputPort} -RemoteAddress LocalSubnet -Action Allow -Profile Any | Out-Null
+New-NetFirewallRule -DisplayName '{UdpRuleName}' -Direction Inbound -Protocol UDP -LocalPort {Constants.InputPort},{Constants.DiscoveryPort},{Constants.VideoPort} -RemoteAddress LocalSubnet -Action Allow -Profile Any | Out-Null
+New-NetFirewallRule -DisplayName '{TcpRuleName}' -Direction Inbound -Protocol TCP -LocalPort {Constants.InputPort},{Constants.VideoPort},{Constants.FileTransferPort} -RemoteAddress LocalSubnet -Action Allow -Profile Any | Out-Null
 ";
 
             // 스크립트를 임시 파일로 저장하지 않고 명령줄에 그대로 넘긴다.

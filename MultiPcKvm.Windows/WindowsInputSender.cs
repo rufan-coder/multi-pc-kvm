@@ -37,6 +37,11 @@ namespace MultiPcKvm.Windows
                 case MessageType.KeyUp:
                     ApplyKey(message.Value1, isDown: false);
                     break;
+
+                case MessageType.MouseWheel:
+                    // 휠일 때는 Value1 이 굴린 양(한 칸 120), Value2 가 0 세로 / 1 가로다.
+                    ApplyWheel(message.Value1, horizontal: message.Value2 == 1);
+                    break;
             }
         }
 
@@ -93,6 +98,36 @@ namespace MultiPcKvm.Windows
             //   32비트와 64비트에서 구조체 크기가 달라진다.
             //   숫자를 직접 적어놓으면 한쪽 환경에서 조용히 실패한다.
             //   그래서 "지금 이 환경에서의 크기" 를 그때그때 계산해서 넘긴다.
+            Win32.SendInput(1, inputs, Marshal.SizeOf<Win32.INPUT>());
+        }
+
+        // ─────────────────────────────────────────────────────────
+        //  마우스 휠
+        // ─────────────────────────────────────────────────────────
+
+        // 휠을 굴린다. 지금 커서가 있는 자리의 창이 받는다. (Windows 와 같다)
+        private void ApplyWheel(int delta, bool horizontal)
+        {
+            // 0 이면 굴린 게 없다. 너무 큰 값은 네트워크로 들어온 이상한 값이므로 무시한다.
+            // (한 번에 수십 칸 = 수천 이상은 실제 마우스에서 나오지 않는다)
+            if (delta == 0 || Math.Abs(delta) > 120 * 50)
+                return;
+
+            Win32.INPUT[] inputs = new Win32.INPUT[1];
+            inputs[0].type = Win32.INPUT_MOUSE;
+            inputs[0].u.mi = new Win32.MOUSEINPUT
+            {
+                dx = 0,
+                dy = 0,
+
+                // mouseData 는 부호 없는 칸이지만, 음수(아래로)는 그대로 비트를 넘기면 된다.
+                // unchecked = 음수를 부호 없는 수로 바꿀 때 오류 내지 말고 비트 그대로 바꿔라.
+                mouseData = unchecked((uint)delta),
+                dwFlags = horizontal ? Win32.MOUSEEVENTF_HWHEEL : Win32.MOUSEEVENTF_WHEEL,
+                time = 0,
+                dwExtraInfo = IntPtr.Zero
+            };
+
             Win32.SendInput(1, inputs, Marshal.SizeOf<Win32.INPUT>());
         }
 

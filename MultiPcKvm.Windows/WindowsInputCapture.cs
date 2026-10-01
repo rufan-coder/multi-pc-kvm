@@ -84,6 +84,34 @@ namespace MultiPcKvm.Windows
             }
         }
 
+        // ── 키보드만 삼키기 (화면 보기 창) ────────────────────
+        //
+        // 화면 보기 창을 쓰는 동안에는 마우스는 내 PC 에서 그대로 쓰고(창 위에서 움직여야 하니까)
+        // 키보드만 상대에게 보낸다.
+        //
+        // 창으로 받지 않고 여기서 받는 이유:
+        //   Alt+Tab, Windows 키 같은 것은 Windows 가 먼저 가로채서 창까지 오지 않는다.
+        //   그러면 상대에게 못 보내고 내 PC 에서 작업 전환·시작 메뉴가 열린다.
+        //   후킹은 Windows 보다 먼저 받으므로 막고 넘길 수 있다.
+        //   (Ctrl+Alt+Del 만은 Windows 보안 기능이라 후킹으로도 못 막는다)
+        //
+        // 마우스 삼키기와 같은 자동 복구가 걸린다. 연결이 끊겨 신호가 2초 없으면 풀린다.
+        // (키보드가 계속 막혀 있으면 사용자가 아무것도 못 하므로)
+        private volatile bool _swallowKeyboard;
+
+        public bool SwallowKeyboard
+        {
+            get => _swallowKeyboard;
+            set
+            {
+                // 켜자마자 자동 복구가 풀지 않게 감시 시계를 0으로 맞춘다.
+                if (value && !_swallowKeyboard)
+                    KeepAlive();
+
+                _swallowKeyboard = value;
+            }
+        }
+
         // 삼키는 동안 커서를 묶어둘 자리 (화면 한가운데).
         //
         // 마우스가 움직일 때마다 여기서 얼마나 벗어나려 했는지를 재고,
@@ -131,7 +159,7 @@ namespace MultiPcKvm.Windows
                 Thread.Sleep(200);
 
                 // 삼키는 중이 아니면 감시할 게 없다.
-                if (!_swallowInput)
+                if (!_swallowInput && !_swallowKeyboard)
                     continue;
 
                 long last = Interlocked.Read(ref _lastKeepAlive);
@@ -141,6 +169,7 @@ namespace MultiPcKvm.Windows
                 {
                     // 신호가 끊겼다. 이유는 알 필요 없다. 그냥 푼다.
                     SwallowInput = false;
+                    SwallowKeyboard = false;
 
                     Console.WriteLine();
                     Console.WriteLine($"  [자동 복구] {elapsed}ms 동안 신호 없음 → 삼키기를 해제했습니다.");
@@ -358,7 +387,7 @@ namespace MultiPcKvm.Windows
             //
             // nCode >= 0 일 때만 삼켜야 한다.
             // nCode 가 음수면 "건드리지 말라" 는 뜻이라 무조건 넘겨야 한다.
-            if (nCode >= 0 && SwallowInput)
+            if (nCode >= 0 && (SwallowInput || _swallowKeyboard))
                 return (IntPtr)1;
 
             // 다음 프로그램에게 넘긴다.
@@ -441,7 +470,10 @@ namespace MultiPcKvm.Windows
                     case Win32.WM_MBUTTONDOWN: RaiseButton(3, true);  break;
                     case Win32.WM_MBUTTONUP:   RaiseButton(3, false); break;
 
-                    // 휠은 아직 MessageType 에 없다. 나중에 추가한다.
+                    // 휠. 굴린 양은 mouseData 의 위쪽 16비트에 부호 있는 값으로 들어 있다.
+                    // (short) 로 바꿔야 아래로 굴린 음수(-120)가 제대로 나온다.
+                    case Win32.WM_MOUSEWHEEL:  RaiseWheel((short)(data.mouseData >> 16), horizontal: false); break;
+                    case Win32.WM_MOUSEHWHEEL: RaiseWheel((short)(data.mouseData >> 16), horizontal: true);  break;
                 }
 
                 // 삼키기 — 키보드와 같은 방식이다.
@@ -465,6 +497,20 @@ namespace MultiPcKvm.Windows
             }
 
             return Win32.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+        }
+
+        // 휠 메시지를 만들어서 알린다. (MessageType.MouseWheel 의 약속대로)
+        private void RaiseWheel(int delta, bool horizontal)
+        {
+            if (delta == 0)
+                return;
+
+            InputCaptured?.Invoke(new InputMessage
+            {
+                Type = MessageType.MouseWheel,
+                Value1 = delta,
+                Value2 = horizontal ? 1 : 0
+            });
         }
 
         // 버튼 메시지를 만들어서 알린다. 위에서 여섯 번 반복되는 걸 줄이려고 뺐다.

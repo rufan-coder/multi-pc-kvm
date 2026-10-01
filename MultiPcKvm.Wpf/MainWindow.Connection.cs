@@ -407,8 +407,11 @@ namespace MultiPcKvm.Wpf
                     DiagLog.Write($"열쇠 받음 | {item.Name} | 다음부터 코드 없이 연결");
                 }
 
+                // 가로채기는 따로 들고 있는다. 화면 보기 창에서 키보드만 삼킬 때 쓴다. (MainWindow.ScreenView.cs)
+                _capture = new WindowsInputCapture();
+
                 _session = new KvmSession(
-                    new WindowsInputCapture(),
+                    _capture,
                     new WindowsInputSender(),
                     _peer);
 
@@ -618,6 +621,9 @@ namespace MultiPcKvm.Wpf
             // KvmSession.Stop() 이 삼키기를 풀고 눌린 키를 정리한다.
             _session?.Stop();
             _session = null;
+
+            // 화면 보기 창도 닫는다. (창 위 입력을 상대가 더 이상 받아주지 않는다)
+            CloseViewer();
 
             // 일부러 끊었으니 자동으로 다시 붙으면 안 된다.
             _lastAuth = null;

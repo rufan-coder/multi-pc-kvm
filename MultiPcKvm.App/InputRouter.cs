@@ -51,6 +51,15 @@ namespace MultiPcKvm.App
         public int RemoteWidth { get; set; } = 1920;
         public int RemoteHeight { get; set; } = 1080;
 
+        // ── 화면 보기 창을 쓰는 동안 ─────────────────────────
+        //
+        // KeyboardToRemote: 커서가 내 PC 에 있어도 키보드는 상대에게 보낸다.
+        //                   (화면 보기 창이 선택돼 있는 동안. 마우스는 창이 직접 보낸다)
+        // EdgeCrossingPaused: 화면 끝으로 밀어도 넘어가지 않는다.
+        //                   (창을 화면 끝까지 키워 쓰면 창 안에서 움직이다 넘어가 버리므로)
+        public volatile bool KeyboardToRemote;
+        public volatile bool EdgeCrossingPaused;
+
         // 상대 화면 크기를 상대에게서 실제로 받았는가. (ScreenInfo, KvmSession 이 켠다)
         // false 면 위 크기는 짐작한 값이다. 화면(WPF)이 이걸 보고 저장할지 정한다.
         public bool RemoteSizeKnown { get; set; }
@@ -143,10 +152,14 @@ namespace MultiPcKvm.App
                     break;
 
                 default:
-                    // 버튼과 키는 판단할 게 없다.
+                    // 버튼·휠·키는 판단할 게 없다.
                     // 커서가 상대에게 있으면 그대로 넘기고, 내 PC에 있으면 아무것도 안 한다.
                     // (내 PC에 있을 때는 삼키지 않으므로 Windows 가 알아서 처리한다)
-                    if (Location == CursorLocation.Remote)
+                    //
+                    // 단, 화면 보기 창을 쓰는 중(KeyboardToRemote)이면 키는 커서 위치와 상관없이 보낸다.
+                    bool isKey = msg.Type == MessageType.KeyDown || msg.Type == MessageType.KeyUp;
+
+                    if (Location == CursorLocation.Remote || (KeyboardToRemote && isKey))
                         SendToRemote?.Invoke(msg);
                     break;
             }
@@ -163,6 +176,10 @@ namespace MultiPcKvm.App
         // Windows 에서 모니터 두 개를 엇갈리게 놓았을 때와 같다.
         private void CheckEdge(int x, int y)
         {
+            // 화면 보기 창을 쓰는 동안은 넘어가지 않는다.
+            if (EdgeCrossingPaused)
+                return;
+
             ScreenPlacement p = Effective();
 
             bool atEdge = p.Side switch

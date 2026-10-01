@@ -59,6 +59,8 @@ namespace MultiPcKvm.Wpf
             TearDownPeer();
             _discovery?.Stop();
             _tray.Dispose();
+            StopScreenSharing();
+            StopFileTransfer();
         }
 
         // ── 트레이 ────────────────────────────────────────────
