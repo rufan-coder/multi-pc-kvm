@@ -19,6 +19,8 @@ namespace MultiPcKvm.Network.Connection
     /// - PairRequest
     /// - PairResult
     /// - Unpair
+    /// - HelloIdHigh / HelloIdLow
+    /// - PairTokenRequest / PairTokenGrant
     ///
     /// UDP:
     /// - MouseMove
@@ -310,7 +312,8 @@ namespace MultiPcKvm.Network.Connection
                 // 입력 이벤트 + 제어 메시지는 순서/도착이 보장돼야 하므로
                 // 전부 TCP 로 보낸다.
                 //
-                // ScreenInfo / PairRequest / PairResult / Unpair 도 여기.
+                // ScreenInfo / PairRequest / PairResult / Unpair,
+                // HelloIdHigh / HelloIdLow / PairTokenRequest / PairTokenGrant 도 여기.
                 // (App 쪽 peer.Tcp.SendAsync 우회 → peer.SendAsync 로 되돌려도 됨)
                 // -------------------------------------------------
 
@@ -331,6 +334,14 @@ namespace MultiPcKvm.Network.Connection
                 case MessageType.PairResult:
 
                 case MessageType.Unpair:
+
+                case MessageType.HelloIdHigh:
+
+                case MessageType.HelloIdLow:
+
+                case MessageType.PairTokenRequest:
+
+                case MessageType.PairTokenGrant:
 
                     await Tcp.SendAsync(
                         message);
