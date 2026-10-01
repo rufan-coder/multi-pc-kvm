@@ -1,7 +1,7 @@
 ﻿<Window x:Class="MultiPcKvm.Wpf.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="MultiPcKvm" Height="620" Width="440"
+        Title="MultiPcKvm" Height="620" Width="480"
         ResizeMode="CanMinimize"
         Background="#F5F6F8"
         Closing="Window_Closing">
@@ -128,6 +128,7 @@
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
 
                                     <!-- 연결 표시등
@@ -161,8 +162,22 @@
                                                    Style="{StaticResource Dim}" Margin="0,2,0,0" />
                                     </StackPanel>
 
-                                    <!-- 저장된 기기 삭제. 저장된 기기에만 보인다. -->
+                                    <!-- 화면 배치. 저장된 기기에만 보인다.
+                                         (배치는 저장된 기기마다 DB 에 저장되기 때문)
+                                         연결 중에도 누를 수 있고, 저장하면 바로 적용된다. -->
                                     <Button Grid.Column="2"
+                                            Content="배치"
+                                            ToolTip="상대 PC 화면이 내 화면 어느 쪽에 있는지 정합니다"
+                                            Visibility="{Binding IsSaved, Converter={StaticResource BoolToVis}}"
+                                            Tag="{Binding}"
+                                            Click="LayoutButton_Click"
+                                            Padding="8,5" Margin="0,0,6,0"
+                                            Background="Transparent" BorderBrush="#E3E5E9"
+                                            Foreground="#4B5563" FontSize="11"
+                                            VerticalAlignment="Center" />
+
+                                    <!-- 저장된 기기 삭제. 저장된 기기에만 보인다. -->
+                                    <Button Grid.Column="3"
                                             Content="삭제"
                                             ToolTip="저장된 기기 목록에서 삭제합니다"
                                             Visibility="{Binding IsSaved, Converter={StaticResource BoolToVis}}"
@@ -173,7 +188,7 @@
                                             Foreground="#9098A5" FontSize="11"
                                             VerticalAlignment="Center" />
 
-                                    <Button Grid.Column="3"
+                                    <Button Grid.Column="4"
                                             Content="{Binding ActionText}"
                                             IsEnabled="{Binding CanAct}"
                                             Tag="{Binding}"

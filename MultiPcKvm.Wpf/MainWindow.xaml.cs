@@ -101,6 +101,15 @@ namespace MultiPcKvm.Wpf
         // 다른 기기가 먼저 이 PC 에 연결하면 이 창을 닫는다. (HandlePairRequest)
         private PairCodeWindow? _pairDialog;
 
+        // 대기 중에 상대가 알려준 상대 화면 크기. 0 이면 아직 모름.
+        // 네트워크 스레드가 쓰고 화면 스레드가 읽는다. (int 하나씩이라 찢어져 읽힐 일은 없다)
+        private volatile int _peerScreenWidth;
+        private volatile int _peerScreenHeight;
+
+        // 화면 배치를 DB 에서 매번 읽지 않도록 들고 있는다. (키: 기기 ID)
+        // 저장된 배치가 없는 기기는 null 로 기억한다. (없다는 것도 매번 확인하지 않게)
+        private readonly Dictionary<Guid, SavedLayout?> _layoutCache = new();
+
         // 재연결이 진행 중인지. 0.3초마다 겹쳐서 도는 걸 막는다.
         private bool _reconnecting;
         private int _reconnectCount;
@@ -568,6 +577,9 @@ namespace MultiPcKvm.Wpf
             item.IsSaved = false;
             DiagLog.Write($"삭제함 | {item.Name} {item.DeviceId} | 결과 {result}");
 
+            // 화면 배치도 DB 에서 같이 지워졌다. (ON DELETE CASCADE) 기억해 둔 것도 버린다.
+            _layoutCache.Remove(item.DeviceId);
+
             // 꺼져 있는 기기면 목록에서도 뺀다.
             // 켜져 있는 기기는 검색에 잡히고 있으니 "저장 안 된 기기" 로 남긴다.
             if (!item.IsOnline)
@@ -575,6 +587,206 @@ namespace MultiPcKvm.Wpf
 
             ShowHint($"{item.Name} 을(를) 저장된 기기에서 삭제했습니다.", 4);
         }
+
+        // ── 화면 배치 ─────────────────────────────────────────
+        //
+        //   [배치] 버튼      LayoutButton_Click → 배치 창 → DB 저장 (+ 연결 중이면 바로 적용)
+        //   연결할 때        LoadPlacement / KnownRemoteSize → InputRouter 에 넣음
+        //   크기를 받으면     PersistRemoteSize (Tick, 2초마다) → DB 에 크기 저장
+        //
+        // 계산은 전부 MultiPcKvm.App 의 ScreenLayout 이 한다.
+
+        // DB 에 저장된 배치 (기억해 둔 것 우선). 없으면 null.
+        private SavedLayout? GetSavedLayout(Guid deviceId)
+        {
+            if (_store == null)
+                return null;
+
+            if (_layoutCache.TryGetValue(deviceId, out SavedLayout? cached))
+                return cached;
+
+            SavedLayout? saved = null;
+
+            try
+            {
+                saved = _store.GetLayout(deviceId);
+            }
+            catch (Exception ex)
+            {
+                // 읽기 실패해도 연결은 되어야 한다. 기본 배치로 간다.
+                DiagLog.Write($"배치 읽기 실패 | {ex.Message}");
+            }
+
+            _layoutCache[deviceId] = saved;
+            return saved;
+        }
+
+        // 저장된 배치. 없으면 null → 처음 위치(내 화면 왼쪽, 가운데 맞춤)를 쓴다.
+        //
+        // 처음 위치를 여기서 계산하지 않고 null 로 넘기는 이유:
+        //   가운데 맞춤은 상대 화면 크기에 따라 달라진다. 연결 직후에는 아직 크기를 모를 수 있다.
+        //   null 이면 InputRouter 가 실제 크기를 받는 순간 다시 가운데로 맞춘다.
+        private ScreenPlacement? LoadPlacement(DeviceItem item) =>
+            GetSavedLayout(item.DeviceId)?.Placement;
+
+        // 상대 화면 크기로 쓸 값과, 그게 실제 값인지.
+        //   1) 지금 대기 상태로 이어진 상대가 방금 알려준 크기 (가장 최신)
+        //   2) DB 에 저장해 둔 크기 (지난번 연결 때 받은 값)
+        //   3) 둘 다 없으면 내 화면과 같다고 짐작
+        private (int Width, int Height, bool Known) KnownRemoteSize(DeviceItem item)
+        {
+            if (_peerItem != null && _peerItem.DeviceId == item.DeviceId &&
+                _peerScreenWidth > 0 && _peerScreenHeight > 0)
+            {
+                return (_peerScreenWidth, _peerScreenHeight, true);
+            }
+
+            SavedLayout? saved = GetSavedLayout(item.DeviceId);
+
+            if (saved != null && saved.ScreenWidth > 0 && saved.ScreenHeight > 0)
+                return (saved.ScreenWidth, saved.ScreenHeight, true);
+
+            return (_myWidth, _myHeight, false);
+        }
+
+        // [배치] 버튼
+        private void LayoutButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is not FrameworkElement fe || fe.Tag is not DeviceItem item)
+                return;
+
+            if (_store == null)
+            {
+                ShowHint("저장소를 열지 못해서 배치를 저장할 수 없습니다.", 5);
+                return;
+            }
+
+            // 지금 이 기기를 조종 중인가. 그렇다면 연결에서 받은 실제 크기·배치를 쓴다.
+            bool controllingIt = _session != null && _connectedItem == item;
+
+            (int width, int height, bool known) =
+                controllingIt && _session!.Router.RemoteSizeKnown
+                    ? (_session.Router.RemoteWidth, _session.Router.RemoteHeight, true)
+                    : KnownRemoteSize(item);
+
+            ScreenPlacement? current = controllingIt
+                ? _session!.Router.Placement
+                : LoadPlacement(item);
+
+            var window = new LayoutWindow(
+                item.Name, _myWidth, _myHeight, width, height, known, current)
+            {
+                Owner = this
+            };
+
+            if (window.ShowDialog() != true)
+                return;
+
+            var layout = new SavedLayout
+            {
+                DeviceId = item.DeviceId,
+                Placement = window.Result,
+                ScreenWidth = width,
+                ScreenHeight = height,
+            };
+
+            StoreResult result = _store.SaveLayout(layout);
+
+            DiagLog.Write($"배치 저장 | {item.Name} | {DescribePlacement(window.Result)} | 결과 {result}");
+
+            if (result != StoreResult.Ok && result != StoreResult.Created)
+            {
+                ShowHint("배치를 저장하지 못했습니다: " + _store.LastMessage, 6);
+                return;
+            }
+
+            _layoutCache[item.DeviceId] = layout;
+
+            // 지금 조종 중이면 바로 적용한다. 다시 연결할 필요 없다.
+            // (커서가 상대 화면에 가 있으면 다음에 넘어갈 때부터 새 배치로 간다)
+            if (_session != null && _connectedItem == item)
+            {
+                _session.Router.Placement = window.Result;
+                ShowHint("배치를 바꿨습니다. " + CrossHint(window.Result.Side), 6);
+            }
+            else
+            {
+                ShowHint($"{item.Name} 의 화면 배치를 저장했습니다. 다음 연결부터 적용됩니다.", 5);
+            }
+        }
+
+        // 상대 화면 크기를 새로 알게 됐으면 DB 에 저장한다. (Tick 에서 2초마다)
+        //
+        // 다음에 배치 창을 열 때 연결 전이라도 실제 비율로 그리고,
+        // 다음에 연결할 때 처음부터 맞는 크기로 시작하려는 것이다.
+        // 저장된 크기와 같으면 아무것도 안 한다. (DB 에 2초마다 쓰지 않도록)
+        private void PersistRemoteSize()
+        {
+            if (_store == null)
+                return;
+
+            DeviceItem? target = _connectedItem ?? _peerItem;
+
+            if (target == null || !target.IsSaved)
+                return;
+
+            int width, height;
+
+            if (_session != null && _connectedItem == target && _session.Router.RemoteSizeKnown)
+            {
+                width = _session.Router.RemoteWidth;
+                height = _session.Router.RemoteHeight;
+            }
+            else if (_peerItem == target && _peerScreenWidth > 0 && _peerScreenHeight > 0)
+            {
+                width = _peerScreenWidth;
+                height = _peerScreenHeight;
+            }
+            else
+            {
+                return;     // 아직 실제 크기를 모른다
+            }
+
+            SavedLayout? saved = GetSavedLayout(target.DeviceId);
+
+            if (saved != null && saved.ScreenWidth == width && saved.ScreenHeight == height)
+                return;
+
+            var layout = new SavedLayout
+            {
+                DeviceId = target.DeviceId,
+                // 배치를 정한 적이 없으면 처음 위치(왼쪽, 가운데)를 실제 크기로 계산해 저장한다.
+                Placement = saved?.Placement ??
+                    ScreenLayout.DefaultPlacement(_myWidth, _myHeight, width, height),
+                ScreenWidth = width,
+                ScreenHeight = height,
+            };
+
+            try
+            {
+                StoreResult result = _store.SaveLayout(layout);
+
+                if (result == StoreResult.Ok || result == StoreResult.Created)
+                {
+                    _layoutCache[target.DeviceId] = layout;
+                    DiagLog.Write($"상대 화면 크기 저장 | {target.Name} | {width}×{height}");
+                }
+            }
+            catch (Exception ex)
+            {
+                DiagLog.Write($"상대 화면 크기 저장 실패 | {ex.Message}");
+            }
+        }
+
+        // 넘어가는 방법 안내. 예) "마우스를 화면 오른쪽 끝까지 밀면 ..."
+        private static string CrossHint(RemotePosition side) =>
+            $"마우스를 화면 {ScreenLayout.SideName(side)} 끝까지 밀면 상대 PC 로 넘어갑니다. " +
+            $"돌아오려면 상대 화면의 {ScreenLayout.SideName(ScreenLayout.Opposite(side))} 끝까지 미세요.";
+
+        // 기록 파일용 한 줄. 예) "오른쪽 +300"
+        private static string DescribePlacement(ScreenPlacement p) =>
+            $"{ScreenLayout.SideName(p.Side)} {(p.Offset >= 0 ? "+" : "")}{p.Offset}";
+
 
         // 꺼져 있는 저장된 기기의 상태 글자
         private static string OfflineText(DateTime? lastSeenUtc) =>
@@ -708,6 +920,15 @@ namespace MultiPcKvm.Wpf
                     // 대기 상태에는 KvmSession 이 없어서 주기적으로 보낼 주체가 없다.
                     // 그래서 받을 때마다 답하는 방식으로 대신한다.
                     _ = SendMyScreenInfoAsync();
+
+                    // 받은 크기는 기억해 둔다. 화면 배치 창에 상대 화면을 실제 비율로 그리고,
+                    // 나중에 내가 이 기기를 조종할 때 처음부터 맞는 크기로 시작하려는 것이다.
+                    // (DB 저장은 화면 담당 스레드인 Tick 에서 한다)
+                    if (message.Value1 > 0 && message.Value2 > 0)
+                    {
+                        _peerScreenWidth = message.Value1;
+                        _peerScreenHeight = message.Value2;
+                    }
                     return;
 
                 default:
@@ -955,8 +1176,7 @@ namespace MultiPcKvm.Wpf
                 HintText.Text = beingControlled
                         ? "상대가 이 PC 를 조종하고 있습니다. 그 기기의 [연결 끊기] 를 누르면 이 PC 에서도 끊을 수 있습니다."
                         : _session != null
-                            ? "마우스를 화면 오른쪽 끝까지 밀면 상대 PC 로 넘어갑니다. " +
-                              "돌아오려면 상대 화면의 왼쪽 끝까지 미세요."
+                            ? CrossHint(_session.Router.EffectivePlacement.Side)
                             : "연결할 기기의 [연결] 을 누르세요.";
             }
 
@@ -1085,6 +1305,9 @@ namespace MultiPcKvm.Wpf
 
                 if (_session == null && _peer?.IsTcpConnected == true)
                     _ = SendMyScreenInfoAsync();
+
+                // 상대 화면 크기를 새로 알게 됐으면 화면 배치 DB 에 저장한다.
+                PersistRemoteSize();
             }
 
             // 8) 방화벽 상태를 1분마다 다시 확인한다.
@@ -1390,23 +1613,27 @@ namespace MultiPcKvm.Wpf
                 _session.Router.LocalWidth = _myWidth;
                 _session.Router.LocalHeight = _myHeight;
 
-                // TODO(2단계): 상대 화면 크기를 연결 직후 주고받아서 채운다.
-                //              지금은 내 것과 같다고 가정한다.
-                _session.Router.RemoteWidth = _myWidth;
-                _session.Router.RemoteHeight = _myHeight;
+                // 상대 화면 크기와 배치.
+                //
+                // 크기: 실제 크기는 연결 직후 상대가 보내준다(ScreenInfo → KvmSession).
+                //       그 전까지 쓸 값을 정한다. 아는 값이 있으면 그걸, 없으면 내 크기로 짐작.
+                // 배치: [배치] 창에서 저장한 자리. 없으면 내 화면 왼쪽, 가운데 맞춤.
+                (int remoteWidth, int remoteHeight, bool sizeKnown) = KnownRemoteSize(item);
 
-                // TODO(5단계): 드래그 배치로 대체한다.
-                _session.Router.RemoteAt = RemotePosition.Right;
+                _session.Router.RemoteWidth = remoteWidth;
+                _session.Router.RemoteHeight = remoteHeight;
+                _session.Router.RemoteSizeKnown = sizeKnown;
+                _session.Router.Placement = LoadPlacement(item);
+
+                DiagLog.Write($"배치 적용 | {item.Name} | {DescribePlacement(_session.Router.EffectivePlacement)}{(_session.Router.Placement == null ? " (처음 위치)" : "")} | 상대 크기 {remoteWidth}×{remoteHeight}{(sizeKnown ? "" : " (짐작)")}");
 
                 _session.Start();
 
                 _connectedItem = item;
                 item.IsConnected = true;
 
-                HintText.Text =
-                    "마우스를 화면 오른쪽 끝까지 밀면 이 기기로 넘어갑니다. " +
-                    "넘어가 있는 동안에는 이 PC 의 키보드·마우스가 동작하지 않습니다. " +
-                    "돌아오려면 상대 화면의 왼쪽 끝까지 미세요.";
+                HintText.Text = CrossHint(_session.Router.EffectivePlacement.Side) + " " +
+                    "넘어가 있는 동안에는 이 PC 의 키보드·마우스가 동작하지 않습니다.";
             }
             catch (Exception ex)
             {
@@ -1644,6 +1871,10 @@ namespace MultiPcKvm.Wpf
             _peer?.StopListening();
             _peer = null;
             _peerItem = null;
+
+            // 다른 기기와 대기 상태를 새로 만들 것이므로, 앞 상대의 화면 크기는 잊는다.
+            _peerScreenWidth = 0;
+            _peerScreenHeight = 0;
         }
 
 

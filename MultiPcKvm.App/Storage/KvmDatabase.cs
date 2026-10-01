@@ -32,7 +32,11 @@ namespace MultiPcKvm.App.Storage
         // 테이블 구조를 바꾸는 날이 오면 이 숫자를 올리고,
         // EnsureCreated 에서 "예전 버전이면 이렇게 고쳐라" 를 추가한다.
         // DB 파일 안에는 PRAGMA user_version 으로 기록된다.
-        public const int SchemaVersion = 1;
+        //
+        // 버전 기록
+        //   1 : 3주차 DDL
+        //   2 : screen_layout 에 edge_offset 추가 (화면 배치를 칸이 아니라 자유 위치로)
+        public const int SchemaVersion = 2;
 
         public string FilePath { get; }
 
@@ -109,6 +113,20 @@ namespace MultiPcKvm.App.Storage
                 command.ExecuteNonQuery();
             }
 
+            // 버전 1 로 만들어진 DB 를 버전 2 로 올린다.
+            //
+            // CREATE TABLE IF NOT EXISTS 는 테이블이 이미 있으면 아무것도 안 한다.
+            // 그래서 예전에 만든 DB 에는 새 칸(edge_offset)이 저절로 생기지 않는다.
+            // 칸이 없을 때만 추가한다. (새로 만든 DB 에는 위 DDL 로 이미 있다)
+            if (!HasColumn(connection, transaction, "screen_layout", "edge_offset"))
+            {
+                using SqliteCommand command = connection.CreateCommand();
+                command.Transaction = transaction;
+                command.CommandText =
+                    "ALTER TABLE screen_layout ADD COLUMN edge_offset INTEGER NOT NULL DEFAULT 0;";
+                command.ExecuteNonQuery();
+            }
+
             using (SqliteCommand command = connection.CreateCommand())
             {
                 command.Transaction = transaction;
@@ -119,11 +137,33 @@ namespace MultiPcKvm.App.Storage
             transaction.Commit();
         }
 
+        // 테이블에 그 칸이 있는가. (PRAGMA table_info 는 칸마다 한 줄을 돌려준다. 1번째 값이 이름)
+        private static bool HasColumn(
+            SqliteConnection connection,
+            SqliteTransaction transaction,
+            string table,
+            string column)
+        {
+            using SqliteCommand command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = $"PRAGMA table_info({table});";
+
+            using SqliteDataReader reader = command.ExecuteReader();
+
+            while (reader.Read())
+            {
+                if (string.Equals(reader.GetString(1), column, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+
+            return false;
+        }
+
 
         // 3주차 DDL + IF NOT EXISTS
         //
-        // 이번 스프린트에서 실제로 읽고 쓰는 건 device 뿐이다.
-        // 나머지 셋도 미리 만드는 이유:
+        // 실제로 읽고 쓰는 건 device 와 screen_layout(화면 배치) 이다.
+        // 나머지 둘도 미리 만드는 이유:
         //   device 를 지울 때 ON DELETE CASCADE 로 함께 지워져야 하는데,
         //   그 동작을 지금 확인해두려면 테이블이 있어야 한다.
         public const string Ddl = @"
@@ -140,6 +180,8 @@ CREATE TABLE IF NOT EXISTS device (
 );
 
 -- 화면 배치 : 각 기기가 내 PC 기준 어느 방향에 있는지
+--   edge_offset : 붙은 변을 따라 밀린 양 (픽셀). 버전 2 에서 추가.
+--                 오른쪽/왼쪽이면 세로로, 위/아래면 가로로 밀린 양.
 CREATE TABLE IF NOT EXISTS screen_layout (
     layout_id     INTEGER PRIMARY KEY AUTOINCREMENT,
     device_id     TEXT    NOT NULL,
@@ -148,6 +190,7 @@ CREATE TABLE IF NOT EXISTS screen_layout (
     screen_height INTEGER NOT NULL,
     dpi_scale     INTEGER NOT NULL DEFAULT 100,
     updated_at    TEXT    NOT NULL,
+    edge_offset   INTEGER NOT NULL DEFAULT 0,
     CONSTRAINT screen_layout_position_ck
         CHECK ( position IN ('LEFT', 'RIGHT', 'TOP', 'BOTTOM') ),
     CONSTRAINT screen_layout_device_fk FOREIGN KEY ( device_id )

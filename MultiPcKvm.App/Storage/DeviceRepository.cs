@@ -17,6 +17,10 @@ namespace MultiPcKvm.App.Storage
     //    SavePaired(id, 이름, ip)    연결 코드를 통과한 기기를 저장한다.
     //                               처음이면 Create, 이미 있으면 Update.
     //
+    //  화면 배치 (screen_layout 테이블)
+    //    GetLayout(id)               저장된 배치. 없으면 null
+    //    SaveLayout(layout)          배치 저장. 처음이면 201, 고쳤으면 200
+    //
     //  SQL 을 이 파일 밖으로 내보내지 않는다.
     //  화면(MainWindow)은 TrustedDevice 와 StoreResult 만 알고, SQL 은 모른다.
     //  나중에 저장 방식을 바꿔도 이 파일만 고치면 된다.
@@ -259,6 +263,113 @@ UPDATE device
             existing.LastSeenAt = now;
 
             return Update(existing);
+        }
+
+
+        // ═════════════════════════════════════════════════════
+        //  화면 배치 (screen_layout)
+        // ═════════════════════════════════════════════════════
+
+        // 저장된 배치. 없으면 null. (처음 연결하는 기기 등)
+        public SavedLayout? GetLayout(Guid deviceId)
+        {
+            using SqliteConnection connection = _db.Open();
+            using SqliteCommand command = connection.CreateCommand();
+
+            // 한 기기에 한 줄만 두지만(SaveLayout 이 고쳐 쓰므로),
+            // 혹시 여러 줄이 있으면 가장 최근 것을 쓴다.
+            command.CommandText = @"
+SELECT position, edge_offset, screen_width, screen_height
+  FROM screen_layout
+ WHERE device_id = $id
+ ORDER BY updated_at DESC
+ LIMIT 1;";
+            command.Parameters.AddWithValue("$id", ToDb(deviceId));
+
+            using SqliteDataReader reader = command.ExecuteReader();
+
+            if (!reader.Read())
+            {
+                Fail(StoreResult.NotFound, "저장된 배치가 없습니다.");
+                return null;
+            }
+
+            Done(StoreResult.Ok, "배치 조회 성공");
+
+            return new SavedLayout
+            {
+                DeviceId = deviceId,
+                Placement = new ScreenPlacement(
+                    ScreenLayout.FromDb(reader.GetString(0)),
+                    (int)reader.GetInt64(1)),
+                ScreenWidth = (int)reader.GetInt64(2),
+                ScreenHeight = (int)reader.GetInt64(3),
+            };
+        }
+
+        // 배치를 저장한다. 이미 있으면 고치고(200), 없으면 새로 넣는다(201).
+        //
+        // 저장된 기기(device 테이블)여야 한다. 아니면 404.
+        // (screen_layout 은 device 를 외래키로 가리키므로 DB 도 거부한다)
+        public StoreResult SaveLayout(SavedLayout layout)
+        {
+            if (layout.DeviceId == Guid.Empty)
+                return Fail(StoreResult.Invalid, "기기 ID 가 비어 있습니다.");
+
+            if (layout.ScreenWidth <= 0 || layout.ScreenHeight <= 0)
+                return Fail(StoreResult.Invalid,
+                    $"화면 크기가 잘못됐습니다: {layout.ScreenWidth}×{layout.ScreenHeight}");
+
+            using SqliteConnection connection = _db.Open();
+
+            if (!Exists(connection, layout.DeviceId))
+                return Fail(StoreResult.NotFound, "저장되지 않은 기기라 배치를 저장할 수 없습니다.");
+
+            // 먼저 고쳐 보고, 고친 줄이 없으면 새로 넣는다.
+            using (SqliteCommand update = connection.CreateCommand())
+            {
+                update.CommandText = @"
+UPDATE screen_layout
+   SET position      = $position,
+       edge_offset   = $offset,
+       screen_width  = $width,
+       screen_height = $height,
+       updated_at    = $now
+ WHERE device_id     = $id;";
+                BindLayout(update, layout);
+
+                if (update.ExecuteNonQuery() > 0)
+                    return Done(StoreResult.Ok, "배치를 고쳤습니다.");
+            }
+
+            using SqliteCommand insert = connection.CreateCommand();
+
+            insert.CommandText = @"
+INSERT INTO screen_layout (device_id, position, edge_offset, screen_width, screen_height, updated_at)
+VALUES ($id, $position, $offset, $width, $height, $now);";
+            BindLayout(insert, layout);
+
+            try
+            {
+                insert.ExecuteNonQuery();
+            }
+            catch (SqliteException ex) when (ex.SqliteErrorCode == SqliteConstraint)
+            {
+                // 바로 위에서 기기가 있는 걸 확인했지만, 그 사이 지워졌을 수 있다.
+                return Fail(StoreResult.NotFound, "DB 제약 조건 위반: " + ex.Message);
+            }
+
+            return Done(StoreResult.Created, "배치를 저장했습니다.");
+        }
+
+        private static void BindLayout(SqliteCommand command, SavedLayout layout)
+        {
+            command.Parameters.AddWithValue("$id", ToDb(layout.DeviceId));
+            command.Parameters.AddWithValue("$position", ScreenLayout.ToDb(layout.Placement.Side));
+            command.Parameters.AddWithValue("$offset", layout.Placement.Offset);
+            command.Parameters.AddWithValue("$width", layout.ScreenWidth);
+            command.Parameters.AddWithValue("$height", layout.ScreenHeight);
+            command.Parameters.AddWithValue("$now", ToDb(DateTime.UtcNow));
         }
 
 

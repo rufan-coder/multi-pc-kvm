@@ -444,6 +444,10 @@ namespace MultiPcKvm.App
                     {
                         Router.RemoteWidth = message.Value1;
                         Router.RemoteHeight = message.Value2;
+
+                        // 짐작한 값이 아니라 실제 값이라고 표시한다.
+                        // 화면(MainWindow)이 이걸 보고 화면 배치 DB 에 크기를 저장한다.
+                        Router.RemoteSizeKnown = true;
                     }
                     return;
 

@@ -47,10 +47,51 @@ namespace MultiPcKvm.App
         public int LocalWidth { get; set; } = 1920;
         public int LocalHeight { get; set; } = 1080;
 
-        // 상대 화면이 어느 쪽에 있는지, 그리고 크기
-        public RemotePosition RemoteAt { get; set; } = RemotePosition.Right;
+        // 상대 화면 크기
         public int RemoteWidth { get; set; } = 1920;
         public int RemoteHeight { get; set; } = 1080;
+
+        // 상대 화면 크기를 상대에게서 실제로 받았는가. (ScreenInfo, KvmSession 이 켠다)
+        // false 면 위 크기는 짐작한 값이다. 화면(WPF)이 이걸 보고 저장할지 정한다.
+        public bool RemoteSizeKnown { get; set; }
+
+        // 상대 화면이 내 화면 옆 어디에 붙어 있는가 (쪽 + 밀린 양). ScreenLayout.cs 참고.
+        //
+        // null 이면 "아직 정하지 않음" → 처음 위치(왼쪽, 가운데 맞춤)를 쓴다.
+        //   처음 위치는 상대 화면 크기에 따라 달라진다. null 로 두면
+        //   연결 직후 실제 크기를 받았을 때 저절로 다시 가운데로 맞춰진다.
+        //
+        // 화면 배치 창에서 바꾸면 연결 중에도 바로 적용된다.
+        // 입력 처리 스레드가 읽는 중에 화면 스레드가 바꿀 수 있으므로
+        // 값 두 개를 따로 두지 않고 객체 하나를 통째로 바꿔 끼운다.
+        public ScreenPlacement? Placement { get; set; }
+
+        // 예전 코드(콘솔 시연 Program.cs)와 맞추려고 남겨둔 것.
+        // 쪽만 바꾸고 밀린 양은 그대로 둔다.
+        public RemotePosition RemoteAt
+        {
+            get => EffectivePlacement.Side;
+            set => Placement = EffectivePlacement with { Side = value };
+        }
+
+        // 지금 실제로 쓰는 배치. (화면 안내 문구에도 쓴다)
+        //
+        //   · 정하지 않았으면 처음 위치
+        //   · 저장해 둔 배치는 예전 상대 화면 크기 기준이라, 연결 후 실제 크기를 받으면
+        //     범위를 벗어날 수 있다. 쓸 때마다 잘라서 항상 맞닿아 있게 한다.
+        public ScreenPlacement EffectivePlacement
+        {
+            get
+            {
+                ScreenPlacement? chosen = Placement;
+
+                return chosen == null
+                    ? ScreenLayout.DefaultPlacement(LocalWidth, LocalHeight, RemoteWidth, RemoteHeight)
+                    : ScreenLayout.Clamp(chosen, LocalWidth, LocalHeight, RemoteWidth, RemoteHeight);
+            }
+        }
+
+        private ScreenPlacement Effective() => EffectivePlacement;
 
 
         // ── 현재 상태 ─────────────────────────────────────────
@@ -115,9 +156,16 @@ namespace MultiPcKvm.App
         // ── 내 PC → 상대 PC ───────────────────────────────────
 
         // 커서가 화면 경계에 닿았는지 확인한다.
+        //
+        // 상대 화면과 "맞닿은 구간" 에서만 넘어간다.
+        // 예) 상대 화면을 오른쪽에 300 픽셀 내려 붙였으면,
+        //     내 화면 오른쪽 끝 중 y 가 300 보다 위인 곳은 벽이다. 넘어가지 않는다.
+        // Windows 에서 모니터 두 개를 엇갈리게 놓았을 때와 같다.
         private void CheckEdge(int x, int y)
         {
-            bool atEdge = RemoteAt switch
+            ScreenPlacement p = Effective();
+
+            bool atEdge = p.Side switch
             {
                 RemotePosition.Right  => x >= LocalWidth - 1,
                 RemotePosition.Left   => x <= 0,
@@ -126,44 +174,58 @@ namespace MultiPcKvm.App
                 _ => false
             };
 
-            if (atEdge)
-                GoToRemote(x, y);
+            if (!atEdge)
+                return;
+
+            // 붙은 변을 따라 상대 화면 안에 들어가는 자리인가
+            bool vertical = p.Side == RemotePosition.Right || p.Side == RemotePosition.Left;
+
+            int along = vertical ? y - p.Offset : x - p.Offset;
+            int remoteLength = vertical ? RemoteHeight : RemoteWidth;
+
+            if (along < 0 || along > remoteLength - 1)
+                return;     // 맞닿지 않은 구간 → 벽
+
+            GoToRemote(x, y, p);
         }
 
         // 커서를 상대 PC로 넘긴다.
-        private void GoToRemote(int x, int y)
+        private void GoToRemote(int x, int y, ScreenPlacement p)
         {
-            // ★ 비율 변환은 여기서 딱 한 번만 한다.
+            // ★ 좌표는 비율로 늘리거나 줄이지 않고 픽셀 그대로 이어 붙인다.
             //
-            //   내 화면 세로 1080, 상대 1440 이라면
-            //   내 화면 540 번째 줄은 상대 화면 720 번째 줄에 해당한다.
+            //   배치 창에서 놓은 모양 그대로 이어져야 하기 때문이다.
+            //   상대를 오른쪽에 300 픽셀 내려 붙였으면,
+            //   내 화면 y = 500 에서 넘어가면 상대 화면 y = 200 으로 들어간다. (500 - 300)
+            //   Windows 에서 모니터 두 개를 이어 쓸 때와 같은 방식이다.
             //
-            //   매번 환산하면 안 되는 이유:
-            //     나눗셈에서 소수점이 잘려나간다. 그게 매번 쌓이면
-            //     커서가 미세하게 떨리거나 조금씩 밀린다.
-            //   그래서 넘어가는 순간에만 환산하고, 그 뒤로는 이동량만 더한다.
-            switch (RemoteAt)
+            //   (예전에는 변 전체를 비율로 맞췄다. 그러면 배치를 엇갈리게 놓은 의미가 없어진다)
+            switch (p.Side)
             {
                 case RemotePosition.Right:
                     RemoteX = 0;                              // 상대 화면 왼쪽 끝으로 들어간다
-                    RemoteY = Map(y, LocalHeight, RemoteHeight);
+                    RemoteY = y - p.Offset;
                     break;
 
                 case RemotePosition.Left:
                     RemoteX = RemoteWidth - 1;                // 상대 화면 오른쪽 끝으로 들어간다
-                    RemoteY = Map(y, LocalHeight, RemoteHeight);
+                    RemoteY = y - p.Offset;
                     break;
 
                 case RemotePosition.Top:
-                    RemoteX = Map(x, LocalWidth, RemoteWidth);
+                    RemoteX = x - p.Offset;
                     RemoteY = RemoteHeight - 1;               // 상대 화면 아래쪽 끝으로 들어간다
                     break;
 
                 case RemotePosition.Bottom:
-                    RemoteX = Map(x, LocalWidth, RemoteWidth);
+                    RemoteX = x - p.Offset;
                     RemoteY = 0;                              // 상대 화면 위쪽 끝으로 들어간다
                     break;
             }
+
+            // 혹시 모를 계산 오차로 화면 밖 좌표가 가지 않게 한 번 더 자른다.
+            RemoteX = Math.Clamp(RemoteX, 0, RemoteWidth - 1);
+            RemoteY = Math.Clamp(RemoteY, 0, RemoteHeight - 1);
 
             // 순서가 중요하다. 상태를 먼저 바꾸고 삼키기를 켠다.
             CursorLocation prev = Location;
@@ -192,11 +254,13 @@ namespace MultiPcKvm.App
             int nx = RemoteX + dx;
             int ny = RemoteY + dy;
 
+            ScreenPlacement p = Effective();
+
             // 상대 화면 밖으로 나가려 하는가? 그렇다면 내 PC로 돌아올 때다.
             //
             // 들어간 쪽의 반대편이 아니라 "들어간 쪽" 으로 되돌아 나온다.
             // 상대가 오른쪽에 있으면 상대 화면 왼쪽 끝으로 나와야 내 화면 오른쪽으로 돌아온다.
-            bool leaving = RemoteAt switch
+            bool leaving = p.Side switch
             {
                 RemotePosition.Right  => nx < 0,
                 RemotePosition.Left   => nx > RemoteWidth - 1,
@@ -205,10 +269,25 @@ namespace MultiPcKvm.App
                 _ => false
             };
 
+            // 단, 맞닿은 구간에서 나갈 때만 돌아온다. 나머지는 벽이다.
+            //
+            // 예) 상대를 오른쪽에 300 픽셀 내려 붙였고 상대 화면이 더 길면,
+            //     상대 화면 왼쪽 끝 아래쪽 일부는 내 화면 옆이 아니다. 거기서는 안 넘어간다.
             if (leaving)
             {
-                ComeBack(nx, ny);
-                return;
+                bool vertical = p.Side == RemotePosition.Right || p.Side == RemotePosition.Left;
+
+                int along = vertical
+                    ? Math.Clamp(ny, 0, RemoteHeight - 1) + p.Offset
+                    : Math.Clamp(nx, 0, RemoteWidth - 1) + p.Offset;
+
+                int localLength = vertical ? LocalHeight : LocalWidth;
+
+                if (along >= 0 && along <= localLength - 1)
+                {
+                    ComeBack(nx, ny);
+                    return;
+                }
             }
 
             // 상대 화면 안에 머무르도록 자른다.
@@ -233,27 +312,33 @@ namespace MultiPcKvm.App
                 return;
 
             // 내 화면 어디로 돌아올지 계산한다. 넘어갈 때의 반대 과정이다.
+            // (상대 좌표 + 밀린 양 = 내 좌표)
+            ScreenPlacement p = Effective();
+
+            int rx = Math.Clamp(lastRemoteX, 0, RemoteWidth - 1);
+            int ry = Math.Clamp(lastRemoteY, 0, RemoteHeight - 1);
+
             int localX, localY;
 
-            switch (RemoteAt)
+            switch (p.Side)
             {
                 case RemotePosition.Right:
                     localX = LocalWidth - 1;
-                    localY = Map(lastRemoteY, RemoteHeight, LocalHeight);
+                    localY = ry + p.Offset;
                     break;
 
                 case RemotePosition.Left:
                     localX = 0;
-                    localY = Map(lastRemoteY, RemoteHeight, LocalHeight);
+                    localY = ry + p.Offset;
                     break;
 
                 case RemotePosition.Top:
-                    localX = Map(lastRemoteX, RemoteWidth, LocalWidth);
+                    localX = rx + p.Offset;
                     localY = 0;
                     break;
 
                 default: // Bottom
-                    localX = Map(lastRemoteX, RemoteWidth, LocalWidth);
+                    localX = rx + p.Offset;
                     localY = LocalHeight - 1;
                     break;
             }
@@ -284,23 +369,6 @@ namespace MultiPcKvm.App
         {
             if (Location == CursorLocation.Remote)
                 ComeBack(RemoteX, RemoteY);
-        }
-
-
-        // ── 도우미 ────────────────────────────────────────────
-
-        // 한 화면의 위치를 다른 화면의 같은 비율 위치로 바꾼다.
-        //
-        // long 으로 바꿔서 곱하는 이유:
-        //   int 끼리 곱하면 값이 너무 커져서 넘칠 수 있다.
-        //   4K 화면이면 3840 × 2160 = 800만이라 아직 괜찮지만,
-        //   나중에 여러 모니터를 합치면 위험해진다. 미리 막아둔다.
-        private static int Map(int value, int fromSize, int toSize)
-        {
-            if (fromSize <= 1)
-                return 0;
-
-            return (int)((long)value * (toSize - 1) / (fromSize - 1));
         }
     }
 }
