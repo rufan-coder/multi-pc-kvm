@@ -93,12 +93,30 @@ namespace MultiPcKvm.Wpf
         // 이유는 ConnectTo 안에 적어뒀다.
         private bool _incomingPaired;
 
-        // 마지막으로 통과한 코드. 끊겼을 때 다시 붙는 데 쓴다.
-        // -1 은 아직 없다는 뜻.
-        private int _lastCode = -1;
+        // 마지막으로 통과한 확인 수단 (코드 또는 저장된 기기 열쇠). 끊겼을 때 다시 붙는 데 쓴다.
+        // null 은 아직 없다는 뜻. (일부러 끊었을 때도 null 로 지워서 다시 붙지 않게 한다)
+        private PairAuth? _lastAuth;
+
+        // 연결 확인에 쓴 것. 코드(4자리)이거나 저장된 기기 열쇠(64비트)다.
+        private sealed record PairAuth(bool IsToken, long Value);
+
+        // ── 저장된 기기 열쇠 (코드 없이 연결) ──
+        //
+        // 상대가 Hello 로 알려준 기기 ID. 앞쪽 절반이 먼저 오고, 뒤쪽 절반이 오면 완성된다.
+        // 네트워크 스레드가 쓰고 읽는다. 화면 스레드도 읽으므로 잠금을 건다.
+        private readonly object _helloLock = new();
+        private long? _helloHigh;
+        private Guid? _claimedPeerId;
+
+        // 내가 코드를 보낸 상대. 이 상대가 보내준 열쇠만 받는다.
+        // (아무 데서나 온 열쇠를 저장하지 않도록. 화면 스레드에서만 쓴다)
+        private Guid? _expectGrantFrom;
+
+        // 열쇠가 기기 저장보다 먼저 도착했을 때 잠시 들고 있는다. (저장 직후 넣는다)
+        private (Guid Id, long Token)? _pendingGrant;
 
         // 지금 떠 있는 코드 입력 창. 없으면 null.
-        // 다른 기기가 먼저 이 PC 에 연결하면 이 창을 닫는다. (HandlePairRequest)
+        // 다른 기기가 먼저 이 PC 에 연결하면 이 창을 닫는다. (HandleIncomingPair)
         private PairCodeWindow? _pairDialog;
 
         // 대기 중에 상대가 알려준 상대 화면 크기. 0 이면 아직 모름.
@@ -136,14 +154,41 @@ namespace MultiPcKvm.Wpf
             _timer.Tick += (s, e) => Tick();
             _timer.Start();
 
-            Loaded += MainWindow_Loaded;
+            // 트레이 아이콘. 왼쪽 클릭 → 창 띄우기, 오른쪽 클릭 메뉴 [종료] → 프로그램 종료
+            _tray = new TrayIcon();
+            _tray.ShowRequested += ShowFromTray;
+            _tray.ExitRequested += ExitApp;
+
+            // 창이 처음 화면에 뜰 때 준비 작업을 한다.
+            // (트레이에 숨긴 채로 시작하면 창이 안 뜨므로, 그때는 App 이 StartServices 를 직접 부른다)
+            Loaded += (s, e) => StartServices();
+
+            // 창이 완전히 닫히면 프로그램을 끝낸다.
+            // App.xaml 의 ShutdownMode 가 OnExplicitShutdown 이라 직접 불러야 한다.
+            // (트레이로 숨기는 동안 창이 없어도 프로그램이 꺼지지 않게 하려고 그렇게 했다)
+            Closed += (s, e) => ExitApp();
         }
 
 
         // ── 검색 시작 ─────────────────────────────────────────
 
-        private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
+        // 이미 준비했는가. (창을 숨겼다 다시 띄우면 Loaded 가 또 오므로 한 번만 하게)
+        private bool _started;
+
+        // 준비 작업: 기록 시작 → DB → 설정 → 방화벽 확인 → 검색 시작
+        //
+        // 예전에는 창이 뜰 때(Loaded) 했는데, 트레이에 숨긴 채로 시작하면 창이 뜨지 않는다.
+        // 그래서 따로 빼서, 창이 뜰 때도 부르고 숨긴 채 시작할 때도 App 이 직접 부른다.
+        //
+        // async void 지만 DB 열기(OpenStore)와 설정 읽기는 첫 await 전에 끝난다.
+        // 그래서 이 함수가 돌아온 직후 App 이 StartHiddenEnabled 를 읽어도 된다.
+        public async void StartServices()
         {
+            if (_started)
+                return;
+
+            _started = true;
+
             // 저장된 기기를 먼저 목록에 띄운다. (검색보다 먼저)
             //
             // 순서가 중요한 이유:
@@ -152,6 +197,9 @@ namespace MultiPcKvm.Wpf
             DiagLog.Start();
 
             OpenStore();
+
+            // 설정(자동 실행·트레이·마지막 연결 기기)을 읽어 화면 체크박스에 반영한다.
+            LoadSettings();
 
             // 방화벽이 우리 포트를 막고 있는지 확인한다. (화면 아래 "방화벽: ..." 줄)
             // 규칙을 수백 개 읽느라 시간이 걸릴 수 있어서 기다리지 않고 따로 돌린다.
@@ -580,6 +628,13 @@ namespace MultiPcKvm.Wpf
             // 화면 배치도 DB 에서 같이 지워졌다. (ON DELETE CASCADE) 기억해 둔 것도 버린다.
             _layoutCache.Remove(item.DeviceId);
 
+            // 마지막으로 연결한 기기였으면 자동 연결 대상에서도 뺀다.
+            if (ReadSetting(SettingKeys.LastTarget) == item.DeviceId.ToString())
+                WriteSetting(SettingKeys.LastTarget, null);
+
+            if (_autoTarget == item.DeviceId)
+                CancelAutoConnect("자동 연결 대상 기기를 삭제함");
+
             // 꺼져 있는 기기면 목록에서도 뺀다.
             // 켜져 있는 기기는 검색에 잡히고 있으니 "저장 안 된 기기" 로 남긴다.
             if (!item.IsOnline)
@@ -859,7 +914,46 @@ namespace MultiPcKvm.Wpf
 
             if (message.Type == MessageType.PairRequest)
             {
-                HandlePairRequest(message.Value1);
+                HandleIncomingPair(code: message.Value1, token: null);
+                return;
+            }
+
+            // 코드 대신 저장된 기기 열쇠로 연결하려고 한다.
+            if (message.Type == MessageType.PairTokenRequest)
+            {
+                HandleIncomingPair(code: null, token: PairToken.JoinLong(message.Value1, message.Value2));
+                return;
+            }
+
+            // 연결하려는 쪽이 "나는 이 기기다" 를 알려준다. (두 번에 나눠서 온다)
+            if (message.Type == MessageType.HelloIdHigh)
+            {
+                lock (_helloLock)
+                {
+                    _helloHigh = PairToken.JoinLong(message.Value1, message.Value2);
+                    _claimedPeerId = null;
+                }
+                return;
+            }
+
+            if (message.Type == MessageType.HelloIdLow)
+            {
+                lock (_helloLock)
+                {
+                    if (_helloHigh.HasValue)
+                    {
+                        _claimedPeerId = PairToken.JoinGuid(_helloHigh.Value, PairToken.JoinLong(message.Value1, message.Value2));
+                        _helloHigh = null;
+                    }
+                }
+                return;
+            }
+
+            // 코드로 연결이 승인된 직후, 상대가 "다음부터는 이 열쇠를 써" 를 보내왔다.
+            if (message.Type == MessageType.PairTokenGrant)
+            {
+                long token = PairToken.JoinLong(message.Value1, message.Value2);
+                Dispatcher.InvokeAsync(() => StoreGrantedToken(token));
                 return;
             }
 
@@ -947,29 +1041,42 @@ namespace MultiPcKvm.Wpf
             }
         }
 
-        // 코드가 맞는지 확인하고 답한다.
-        private void HandlePairRequest(int code)
+        // 연결 요청(코드 또는 저장된 기기 열쇠)을 확인하고 답한다.
+        //
+        // code, token 중 하나만 들어온다.
+        // 주의: 네트워크 스레드에서 불린다. 화면·DB 는 Dispatcher 로 넘긴다.
+        private void HandleIncomingPair(int? code, long? token)
         {
+            // Hello 로 알려준 상대 ID. 예전 버전이 보낸 요청이면 없다(null).
+            Guid? claimed;
+
+            lock (_helloLock)
+                claimed = _claimedPeerId;
+
             int result;
 
             // ── 한 방향만 허용한다 ──
             //
             // 내가 이미 조종 중이거나, 지금 막 상대에게 연결을 거는 중이면 거절한다.
-            // 코드가 맞아도 거절한다.
+            // 코드·열쇠가 맞아도 거절한다.
             //
             // 두 번째 경우(거는 중)는 양쪽이 거의 같은 순간에 [연결] 을 누른 상황이다.
             // 둘 다 거절당하니 한쪽이 다시 누르면 된다.
             // 둘 다 받아주면 서로 조종하는 상태가 되고, 그건 빼기로 했다.
             if (_session != null || _pairWaiter != null)
                 result = PairBusy;
-            else if (code == _myCode)
-                result = PairOk;
+            else if (code.HasValue)
+                result = code.Value == _myCode ? PairOk : PairWrongCode;
             else
-                result = PairWrongCode;
+                // 열쇠 비교는 DB 를 읽으므로 화면 담당 스레드에서 한다.
+                result = Dispatcher.Invoke(() => IsValidTokenIn(claimed, token!.Value))
+                    ? PairOk
+                    : PairBadToken;
 
             _ = SendPairResultAsync(result);
 
-            DiagLog.Write($"코드 요청 받음 | 결과 {result} (1 승인, 0 코드 틀림, 2 지금 안 됨)");
+            DiagLog.Write($"{(code.HasValue ? "코드" : "열쇠")} 요청 받음 | 보낸 기기 {claimed?.ToString() ?? "모름"} | " +
+                          $"결과 {result} (1 승인, 0 코드 틀림, 2 지금 안 됨, 3 열쇠 틀림)");
 
             // 승인했으면 "상대가 나에게 붙어 있다" 고 기억해둔다.
             // 이게 켜져 있는 동안 내 [연결] 버튼은 잠긴다.
@@ -979,10 +1086,37 @@ namespace MultiPcKvm.Wpf
             // 화면 갱신은 화면 담당 스레드에서 해야 한다.
             Dispatcher.Invoke(() =>
             {
-                // 상대가 내 코드를 맞혔으면 나도 상대를 신뢰 기기로 저장한다.
-                // (DB 는 화면 담당 스레드에서만 쓰기로 했으므로 여기 안에서 부른다)
-                if (result == PairOk && _peerItem != null)
-                    SaveTrustedDevice(_peerItem);
+                if (result == PairOk)
+                {
+                    // 누가 연결했는지 Hello 로 알았으면 그 기기를 상대로 삼는다.
+                    //
+                    // 예전에는 대기 상태가 향하던 기기(처음 검색된 기기)를 상대로 여겼다.
+                    // 기기가 둘뿐이면 같지만, 셋 이상이면 엉뚱한 이름이 뜨고 엉뚱한 기기가 저장됐다.
+                    DeviceItem? who = claimed.HasValue
+                        ? _devices.FirstOrDefault(d => d.DeviceId == claimed.Value)
+                        : null;
+
+                    if (who != null && who != _peerItem)
+                    {
+                        DiagLog.Write($"상대 기기 바로잡음 | {_peerItem?.Name} → {who.Name}");
+                        _peerItem = who;
+                    }
+
+                    // 상대가 내 코드를 맞혔으면 나도 상대를 신뢰 기기로 저장한다.
+                    // (DB 는 화면 담당 스레드에서만 쓰기로 했으므로 여기 안에서 부른다)
+                    if (_peerItem != null)
+                        SaveTrustedDevice(_peerItem);
+
+                    // 코드로 승인했으면, 다음부터 코드 없이 들어올 열쇠를 만들어 준다.
+                    // 누가 보냈는지 모르면(예전 버전) 만들지 않는다. 엉뚱한 기기에 저장될 수 있다.
+                    if (code.HasValue && who != null && who.IsSaved)
+                        GrantToken(who);
+
+                    // 이제 나는 조종당하는 쪽이다. 다음에 켰을 때 내가 먼저 걸지 않게 "마지막 기기" 를 지운다.
+                    // (조종하는 쪽이 자동으로 걸어온다. 둘 다 걸면 서로 거절된다)
+                    WriteSetting(SettingKeys.LastTarget, null);
+                    CancelAutoConnect("다른 기기가 이 PC 에 연결함");
+                }
 
                 // 내가 코드 입력 창을 띄워둔 사이에 상대가 먼저 연결했다.
                 // 먼저 연결한 쪽이 이기므로 내 입력 창은 닫는다.
@@ -996,17 +1130,122 @@ namespace MultiPcKvm.Wpf
 
                 ShowHint(result switch
                 {
+                    PairOk when token.HasValue => $"{_peerItem?.Name} 이(가) 이 PC 에 연결했습니다. (저장된 기기)",
                     PairOk => $"{_peerItem?.Name} 이(가) 이 PC 에 연결했습니다.",
                     PairBusy => $"{_peerItem?.Name} 이(가) 연결하려 했지만, 이 PC 가 조종 중이라 거절했습니다.",
+                    PairBadToken => "저장되지 않은 기기가 코드 없이 연결하려 해서 거절했습니다.",
                     _ => "잘못된 코드로 연결 시도가 있었습니다."
                 });
             });
+        }
+
+        // 상대가 낸 열쇠가 내가 그 기기에 만들어 준 열쇠와 같은가. (화면 스레드에서)
+        private bool IsValidTokenIn(Guid? claimed, long token)
+        {
+            if (_store == null || claimed == null)
+                return false;
+
+            try
+            {
+                long? saved = _store.GetTokenIn(claimed.Value);
+                return saved.HasValue && saved.Value == token;
+            }
+            catch (Exception ex)
+            {
+                DiagLog.Write($"열쇠 확인 실패 | {ex.Message}");
+                return false;
+            }
+        }
+
+        // 코드로 승인한 기기에게 열쇠를 만들어 주고 보낸다. (화면 스레드에서)
+        //
+        // 이전 열쇠가 있으면 새 것으로 바뀐다. 상대도 새 것으로 덮어쓴다.
+        private void GrantToken(DeviceItem who)
+        {
+            if (_store == null)
+                return;
+
+            long token = PairToken.NewToken();
+
+            StoreResult result = _store.SetTokenIn(who.DeviceId, token);
+
+            DiagLog.Write($"열쇠 만들어 줌 | {who.Name} | 결과 {result}");
+
+            if (result == StoreResult.Ok)
+                _ = SendPairMessageAsync(MessageType.PairTokenGrant, token);
+        }
+
+        // 상대가 보내준 열쇠를 저장한다. (화면 스레드에서)
+        //
+        // 내가 코드를 보낸 상대(_expectGrantFrom)가 보낸 것만 받는다.
+        private void StoreGrantedToken(long token)
+        {
+            Guid? from = _expectGrantFrom;
+
+            if (from == null || _peerItem == null || _peerItem.DeviceId != from.Value || _store == null)
+            {
+                DiagLog.Write("열쇠 받음 | 기다리던 열쇠가 아니라 버림");
+                return;
+            }
+
+            StoreResult result = _store.SetTokenOut(from.Value, token);
+
+            if (result == StoreResult.NotFound)
+            {
+                // 아직 이 기기를 저장하기 전이다. 저장 직후 넣는다. (ConnectTo)
+                _pendingGrant = (from.Value, token);
+                return;
+            }
+
+            _expectGrantFrom = null;
+            DiagLog.Write($"열쇠 받음 | {_peerItem.Name} | 다음부터 코드 없이 연결 | 결과 {result}");
+        }
+
+        // 열쇠 만들기, 64비트·기기 ID 나누고 합치기는 MultiPcKvm.App 의 PairToken 에 있다.
+        // (양쪽 PC 가 같은 규칙을 써야 하므로 한 곳에 모아 두고 시험했다)
+
+        // 64비트 값을 담은 메시지를 보낸다. (Hello, 열쇠)
+        //
+        // _peer.SendAsync 가 아니라 _peer.Tcp.SendAsync 로 보내는 이유:
+        //   PeerConnection.SendAsync(김기령님)는 아는 종류만 보내고 모르는 종류는 예외를 던진다.
+        //   12~15 번은 이번에 새로 만든 종류라 아직 그 목록에 없다.
+        //   어차피 TCP 로 보낼 메시지라 TCP 로 바로 보낸다. 받는 쪽은 종류를 따지지 않고 넘겨준다.
+        private async Task SendPairMessageAsync(MessageType type, long value)
+        {
+            try
+            {
+                if (_peer == null)
+                    return;
+
+                (int high, int low) = PairToken.SplitLong(value);
+
+                await _peer.Tcp.SendAsync(new InputMessage
+                {
+                    Type = type,
+                    Value1 = high,
+                    Value2 = low
+                });
+            }
+            catch
+            {
+                // 못 보내면 상대가 답을 못 하고, 보낸 쪽은 시간 초과로 처리한다.
+            }
+        }
+
+        // "나는 이 기기다" 를 보낸다. 연결 요청(코드·열쇠) 바로 앞에 보낸다.
+        private async Task SendHelloAsync()
+        {
+            (long high, long low) = PairToken.SplitGuid(DeviceIdentity.DeviceId);
+
+            await SendPairMessageAsync(MessageType.HelloIdHigh, high);
+            await SendPairMessageAsync(MessageType.HelloIdLow, low);
         }
 
         // PairResult 의 Value1 에 담는 값. (MessageType.cs 설명 참고)
         private const int PairWrongCode = 0;
         private const int PairOk = 1;
         private const int PairBusy = 2;
+        private const int PairBadToken = 3;     // 저장된 기기 열쇠가 맞지 않음 → 코드로 다시
 
         // 답이 안 왔을 때. 네트워크로 오가는 값은 아니다.
         private const int PairNoAnswer = -1;
@@ -1130,7 +1369,17 @@ namespace MultiPcKvm.Wpf
             // 2) 줄이 끊겼으면 "누가 걸었는지" 기억도 지운다.
             //    안 지우면 상대가 프로그램을 껐는데도 계속 조종당하는 줄 안다.
             if (_peer == null || !_peer.IsTcpConnected)
+            {
                 _incomingPaired = false;
+
+                // 누가 연결했는지(Hello)도 그 줄과 함께 잊는다.
+                // 다음 줄에서 Hello 없이 들어온 요청을 예전 기기로 착각하지 않게.
+                lock (_helloLock)
+                {
+                    _helloHigh = null;
+                    _claimedPeerId = null;
+                }
+            }
 
             // 3) 상대가 나를 조종 중인지 확인한다.
             bool beingControlled = IsBeingControlled();
@@ -1310,7 +1559,10 @@ namespace MultiPcKvm.Wpf
                 PersistRemoteSize();
             }
 
-            // 8) 방화벽 상태를 1분마다 다시 확인한다.
+            // 8) 켜자마자 마지막으로 조종한 기기에 자동 연결 (조건이 맞을 때만)
+            TryAutoConnect();
+
+            // 9) 방화벽 상태를 1분마다 다시 확인한다.
             //
             //    와이파이 → 핫스팟처럼 네트워크를 바꾸면 네트워크 종류(개인/공용)가 바뀌어서
             //    아까는 허용이던 게 지금은 막힐 수 있다. 프로그램을 다시 켜지 않아도 알 수 있게 한다.
@@ -1393,6 +1645,16 @@ namespace MultiPcKvm.Wpf
             if (sender is not FrameworkElement fe || fe.Tag is not DeviceItem item)
                 return;
 
+            // 사용자가 직접 눌렀으니 자동 연결은 그만둔다. (사용자 뜻이 먼저)
+            CancelAutoConnect("사용자가 직접 [연결]/[연결 끊기] 를 누름");
+
+            // 자동 연결이 진행 중이면 겹치지 않게 막는다.
+            if (_autoConnecting)
+            {
+                ShowHint("자동 연결 중입니다. 잠시만 기다려 주세요.", 3);
+                return;
+            }
+
             if (item.IsConnected)
             {
                 Disconnect();
@@ -1446,13 +1708,30 @@ namespace MultiPcKvm.Wpf
             await ConnectTo(item);
         }
 
-        private async Task ConnectTo(DeviceItem item)
+        // 저장된 기기 열쇠. 없으면 null → 코드를 입력받는다.
+        private long? GetTokenOut(DeviceItem item)
         {
-            // ── 1) 상대 화면에 뜬 코드를 입력받는다 ──
+            if (_store == null || !item.IsSaved)
+                return null;
+
+            try
+            {
+                return _store.GetTokenOut(item.DeviceId);
+            }
+            catch (Exception ex)
+            {
+                DiagLog.Write($"열쇠 읽기 실패 | {ex.Message}");
+                return null;
+            }
+        }
+
+        // 상대 화면에 뜬 코드를 입력받는다. 취소했거나 그사이 다른 연결이 먼저 됐으면 null.
+        private int? AskCode(DeviceItem item)
+        {
             var dialog = new PairCodeWindow(item.Name) { Owner = this };
 
             // 입력하는 사이에 다른 기기가 먼저 이 PC 에 연결하면
-            // HandlePairRequest 에서 이 창을 닫는다. 그래서 들고 있는다.
+            // HandleIncomingPair 에서 이 창을 닫는다. 그래서 들고 있는다.
             _pairDialog = dialog;
 
             bool? entered;
@@ -1467,7 +1746,7 @@ namespace MultiPcKvm.Wpf
             }
 
             if (entered != true)
-                return;
+                return null;
 
             // 창이 닫힌 뒤 한 번 더 확인한다. (먼저 연결한 쪽이 이긴다)
             //
@@ -1477,18 +1756,48 @@ namespace MultiPcKvm.Wpf
             {
                 DiagLog.Write($"연결 취소 | {item.Name} | 코드 입력 중에 다른 연결이 먼저 됨");
                 ShowHint("다른 기기가 먼저 연결해서 연결하지 않았습니다.", 5);
-                return;
+                return null;
             }
 
-            int code = dialog.Code;
+            return dialog.Code;
+        }
+
+        // interactive: 사용자가 [연결] 을 누른 경우 true.
+        //              false(켜자마자 자동 연결)면 코드 창을 띄우지 않는다. 열쇠로 안 되면 그냥 그만둔다.
+        private async Task ConnectTo(DeviceItem item, bool interactive = true)
+        {
+            // ── 1) 무엇으로 확인받을지 정한다 ──
+            //
+            // 저장된 기기 열쇠가 있으면 코드 없이 바로 연결한다.
+            // 없으면(처음 연결하는 기기, 열쇠를 지운 기기) 상대 화면의 코드를 입력받는다.
+            long? token = GetTokenOut(item);
+            int code = -1;
+
+            if (token == null && !interactive)
+                return;
+
+            if (token == null)
+            {
+                int? entered = AskCode(item);
+
+                if (entered == null)
+                    return;
+
+                code = entered.Value;
+            }
 
             item.StatusText = "연결 중...";
 
             try
             {
                 // 대기 상태가 다른 기기를 향하고 있으면 그쪽을 정리하고 새로 만든다.
+                //
+                // IP 도 비교한다. 다른 기기가 나에게 연결했다가 끊고 간 뒤라면,
+                // 대기 상태는 그 기기로 바로잡혀 있어도(HandleIncomingPair)
+                // 줄은 처음 만들 때의 IP 를 향하고 있을 수 있다. 그러면 마우스 이동(UDP)이 엉뚱한 곳으로 간다.
+                // (여기는 내가 조종당하는 중에는 오지 않으므로, 상대가 쓰는 줄을 끊을 일은 없다)
                 if (_peer != null && _peerItem != null &&
-                    _peerItem.DeviceId != item.DeviceId)
+                    (_peerItem.DeviceId != item.DeviceId || _peer.IpAddress != item.IpAddress))
                 {
                     TearDownPeer();
                 }
@@ -1538,12 +1847,101 @@ namespace MultiPcKvm.Wpf
                     }
                 }
 
-                // ── 2) 코드를 보내고 승인을 기다린다 ──
-                item.StatusText = "코드 확인 중...";
+                // ── 2) 나를 알리고, 열쇠 또는 코드를 보내 승인을 기다린다 ──
+                //
+                // Hello(내 기기 ID)를 먼저 보낸다. 상대는 이걸로 누가 연결하는지 알고,
+                // 열쇠가 맞는지 확인하고, 코드로 승인하면 나에게 줄 열쇠를 만든다.
+                await SendHelloAsync();
 
-                int result = await RequestPairAsync(code);
+                int result = PairNoAnswer;
 
-                DiagLog.Write($"코드 확인 결과 | {result} (1 승인, 0 코드 틀림, 2 지금 안 됨, -1 응답 없음)");
+                if (token != null)
+                {
+                    item.StatusText = "저장된 기기 확인 중...";
+
+                    result = await RequestTokenPairAsync(token.Value);
+
+                    DiagLog.Write($"열쇠 확인 결과 | {result} (1 승인, 2 지금 안 됨, 3 열쇠 틀림, -1 응답 없음)");
+
+                    // 열쇠로 안 되면 코드로 다시 한다.
+                    //   3 (열쇠 틀림)    : 상대가 나를 저장된 기기에서 지웠거나, 상대 DB 가 새로 만들어졌다.
+                    //                    이 열쇠는 다시 써도 안 되므로 버린다.
+                    //   -1 (답 없음)     : 줄은 살아 있는데 답이 없으면 상대가 예전 버전(열쇠를 모름)이다.
+                    //                    줄까지 끊겼으면 상대가 다른 기기와 연결 중이라 받지 않은 것이므로 코드로 가지 않는다.
+                    bool badToken = result == PairBadToken;
+                    bool oldVersion = result == PairNoAnswer && _peer != null && _peer.IsTcpConnected;
+
+                    if (badToken || oldVersion)
+                    {
+                        if (badToken)
+                        {
+                            _store?.SetTokenOut(item.DeviceId, null);
+                            DiagLog.Write($"열쇠 버림 | {item.Name} | 상대가 받지 않음");
+                        }
+
+                        // 자동 연결이면 코드 창을 띄우지 않고 그만둔다. (사용자가 없을 수 있다)
+                        if (!interactive)
+                        {
+                            if (_peer != null && !_incomingPaired)
+                                _peer.Disconnect();
+
+                            if (badToken)
+                                CancelAutoConnect($"{item.Name} 이(가) 열쇠를 받지 않음 → [연결] 을 눌러 코드 입력 필요");
+
+                            item.StatusText = item.IpAddress;
+                            return;
+                        }
+
+                        ShowHint(badToken
+                            ? $"{item.Name} 이(가) 이 PC 를 저장된 기기에서 지웠습니다. 코드를 입력하세요."
+                            : $"{item.Name} 에 코드 없이 연결하지 못했습니다. 코드를 입력하세요.", 8);
+
+                        int? entered = AskCode(item);
+
+                        if (entered == null || _peer == null)
+                        {
+                            // 코드 입력을 취소했다. 상대가 나에게 쓰는 줄이 아니면 정리한다.
+                            if (_peer != null && !_incomingPaired)
+                                _peer.Disconnect();
+
+                            item.StatusText = item.IpAddress;
+                            return;
+                        }
+
+                        code = entered.Value;
+                        token = null;
+
+                        // 코드를 입력하는 사이 줄이 끊겼을 수 있다.
+                        if (!_peer.IsTcpConnected && !await _peer.ConnectAsync())
+                        {
+                            item.StatusText = item.IpAddress + " · 연결 실패";
+                            ShowHint("연결에 실패했습니다. 상대 프로그램이 켜져 있는지 확인하세요.", 8);
+                            return;
+                        }
+
+                        await SendHelloAsync();
+                    }
+                }
+
+                if (token == null)
+                {
+                    item.StatusText = "코드 확인 중...";
+
+                    // 코드로 승인되면 상대가 열쇠를 보내준다. 이 기기에서 온 것만 받는다.
+                    _expectGrantFrom = item.DeviceId;
+
+                    result = await RequestPairAsync(code);
+
+                    DiagLog.Write($"코드 확인 결과 | {result} (1 승인, 0 코드 틀림, 2 지금 안 됨, -1 응답 없음)");
+                }
+
+                // 기다리는 사이 대기 상태가 정리됐으면(다른 일로 TearDownPeer) 더 진행하지 않는다.
+                if (_peer == null)
+                {
+                    _expectGrantFrom = null;
+                    item.StatusText = item.IpAddress;
+                    return;
+                }
 
                 if (result != PairOk)
                 {
@@ -1591,6 +1989,8 @@ namespace MultiPcKvm.Wpf
                     if (result != PairBusy && !_incomingPaired)
                         _peer.Disconnect();
 
+                    _expectGrantFrom = null;
+
                     item.StatusText = item.IpAddress + " · " + status;
                     ShowHint(hint, 8);
                     return;
@@ -1598,12 +1998,26 @@ namespace MultiPcKvm.Wpf
 
                 // ── 3) 승인됐다. 조종을 시작한다 ──
                 //
-                // 통과한 코드를 기억해둔다. 중간에 줄이 끊기면
-                // 사용자에게 다시 묻지 않고 이 코드로 조용히 다시 붙는다.
-                _lastCode = code;
+                // 통과한 코드(또는 열쇠)를 기억해둔다. 중간에 줄이 끊기면
+                // 사용자에게 다시 묻지 않고 이걸로 조용히 다시 붙는다.
+                _lastAuth = token != null
+                    ? new PairAuth(IsToken: true, token.Value)
+                    : new PairAuth(IsToken: false, code);
 
                 // 신뢰 기기로 저장한다. 다음에 켜면 목록에 미리 떠 있다. (C 또는 U)
                 SaveTrustedDevice(item);
+
+                // 다음에 켜면 이 기기에 자동으로 연결한다. (TryAutoConnect)
+                WriteSetting(SettingKeys.LastTarget, item.DeviceId.ToString());
+
+                // 열쇠가 기기 저장보다 먼저 도착했으면 지금 넣는다.
+                if (_pendingGrant is { } pending && pending.Id == item.DeviceId && _store != null)
+                {
+                    _store.SetTokenOut(pending.Id, pending.Token);
+                    _pendingGrant = null;
+                    _expectGrantFrom = null;
+                    DiagLog.Write($"열쇠 받음 | {item.Name} | 다음부터 코드 없이 연결");
+                }
 
                 _session = new KvmSession(
                     new WindowsInputCapture(),
@@ -1649,7 +2063,7 @@ namespace MultiPcKvm.Wpf
         // 조종 자체를 끊어버리면 사용자가 처음부터 다시 해야 한다.
         private async Task ReconnectAsync()
         {
-            if (_peer == null || _session == null || _lastCode < 0)
+            if (_peer == null || _session == null || _lastAuth == null)
                 return;
 
             _reconnecting = true;
@@ -1677,9 +2091,18 @@ namespace MultiPcKvm.Wpf
                         return;     // 2초 뒤 Tick 이 다시 부른다
                 }
 
-                // 줄만 이어서는 안 된다. 상대는 코드로 확인한 뒤에야
+                // 줄만 이어서는 안 된다. 상대는 코드(또는 열쇠)로 확인한 뒤에야
                 // 나를 "조종 중인 상대" 로 인정한다.
-                int result = await RequestPairAsync(_lastCode);
+                PairAuth? auth = _lastAuth;
+
+                if (auth == null)
+                    return;
+
+                await SendHelloAsync();
+
+                int result = auth.IsToken
+                    ? await RequestTokenPairAsync(auth.Value)
+                    : await RequestPairAsync((int)auth.Value);
 
                 // 답이 없으면 포기하지 않는다. 2초 뒤 Tick 이 다시 부른다.
                 // (예전에는 이것도 "코드가 바뀌었다" 로 처리해서
@@ -1692,12 +2115,23 @@ namespace MultiPcKvm.Wpf
                     // 자동으로는 더 붙을 수 없다. 조종을 멈추고 사용자에게 넘긴다.
                     Disconnect();
 
-                    ShowHint(result == PairBusy
+                    // 열쇠가 거절됐으면 그 열쇠는 버린다. 다음 [연결] 에서 코드를 묻게 된다.
+                    if (result == PairBadToken && _peerItem != null)
+                        _store?.SetTokenOut(_peerItem.DeviceId, null);
+
+                    ShowHint(result switch
+                    {
                         // 그사이 상대가 이 PC 를 반대로 조종하기 시작했다.
-                        ? "상대 PC 가 지금 다른 쪽을 조종하고 있어 다시 연결하지 못했습니다."
+                        PairBusy => "상대 PC 가 지금 다른 쪽을 조종하고 있어 다시 연결하지 못했습니다.",
+
+                        // 상대가 이 PC 를 저장된 기기에서 지웠다.
+                        PairBadToken => "상대 PC 가 이 PC 를 저장된 기기에서 지웠습니다. " +
+                                        "[연결] 을 다시 눌러 코드를 입력하세요.",
+
                         // 상대가 프로그램을 다시 켜면 코드가 새로 뽑힌다.
-                        : "상대 PC 의 연결 코드가 바뀌었습니다. " +
-                          "[연결] 을 다시 눌러 새 코드를 입력하세요.", 10);
+                        _ => "상대 PC 의 연결 코드가 바뀌었습니다. " +
+                             "[연결] 을 다시 눌러 새 코드를 입력하세요."
+                    }, 10);
                     return;
                 }
 
@@ -1722,7 +2156,32 @@ namespace MultiPcKvm.Wpf
         // 코드를 보내고 답을 기다린다.
         //
         // 돌려주는 값: PairOk / PairWrongCode / PairBusy / PairNoAnswer
-        private async Task<int> RequestPairAsync(int code)
+        private Task<int> RequestPairAsync(int code) =>
+            RequestPairCoreAsync(peer => peer.SendAsync(new InputMessage
+            {
+                // PeerConnection 이 종류를 보고 알아서 TCP 로 보낸다.
+                Type = MessageType.PairRequest,
+                Value1 = code
+            }));
+
+        // 저장된 기기 열쇠를 보내고 답을 기다린다.
+        //
+        // 돌려주는 값: PairOk / PairBusy / PairBadToken / PairNoAnswer
+        private Task<int> RequestTokenPairAsync(long token)
+        {
+            (int high, int low) = PairToken.SplitLong(token);
+
+            // 새 종류(14)라 TCP 로 바로 보낸다. (SendPairMessageAsync 설명 참고)
+            return RequestPairCoreAsync(peer => peer.Tcp.SendAsync(new InputMessage
+            {
+                Type = MessageType.PairTokenRequest,
+                Value1 = high,
+                Value2 = low
+            }));
+        }
+
+        // 요청 하나를 보내고 PairResult 를 기다린다. (코드·열쇠 공통)
+        private async Task<int> RequestPairCoreAsync(Func<PeerConnection, Task> send)
         {
             if (_peer == null)
                 return PairNoAnswer;
@@ -1731,12 +2190,7 @@ namespace MultiPcKvm.Wpf
 
             try
             {
-                // PeerConnection 이 종류를 보고 알아서 TCP 로 보낸다.
-                await _peer.SendAsync(new InputMessage
-                {
-                    Type = MessageType.PairRequest,
-                    Value1 = code
-                });
+                await send(_peer);
             }
             catch
             {
@@ -1778,7 +2232,7 @@ namespace MultiPcKvm.Wpf
             _session = null;
 
             // 일부러 끊었으니 자동으로 다시 붙으면 안 된다.
-            _lastCode = -1;
+            _lastAuth = null;
 
             // 상대에게 알린다.
             //
@@ -1809,7 +2263,7 @@ namespace MultiPcKvm.Wpf
         //
         // 조종하는 쪽의 Disconnect 와 같은 신호(Unpair)를 보낸다.
         // 상대는 Unpair 를 받으면 조종을 멈추고, 자동으로 다시 붙지도 않는다.
-        // (OnPeerMessage 의 Unpair 처리 → Disconnect(notifyPeer: false) → _lastCode = -1)
+        // (OnPeerMessage 의 Unpair 처리 → Disconnect(notifyPeer: false) → _lastAuth = null)
         //
         // 신호가 늦게 도착해도 괜찮다. 여기서 _incomingPaired 를 먼저 내리므로
         // 그사이 들어오는 입력은 OnPeerMessage 에서 버려진다.
@@ -1882,11 +2336,461 @@ namespace MultiPcKvm.Wpf
 
         private void Window_Closing(object sender, System.ComponentModel.CancelEventArgs e)
         {
-            // 창을 닫을 때 반드시 정리한다.
-            // 안 하면 후킹이 걸린 채로 프로세스가 남을 수 있다.
+            // [X] 를 눌렀는데 "닫으면 트레이로 숨기기" 가 켜져 있으면 끄지 않고 숨긴다.
+            // 트레이 메뉴 [종료] 로 끄는 중(_exiting)이면 그대로 끈다.
+            if (!_exiting && CloseToTrayBox.IsChecked == true)
+            {
+                e.Cancel = true;
+                Hide();
+                DiagLog.Write("창 숨김 | 트레이로");
+                return;
+            }
+
+            Cleanup();
+        }
+
+        // 프로그램을 끝낼 때 정리한다. 여러 번 불려도 한 번만 한다.
+        //
+        // 반드시 해야 한다. 안 하면 후킹이 걸린 채로 프로세스가 남을 수 있고,
+        // 트레이 아이콘이 마우스를 올릴 때까지 남아 있다.
+        private bool _cleanedUp;
+
+        private void Cleanup()
+        {
+            if (_cleanedUp)
+                return;
+
+            _cleanedUp = true;
+
             _timer.Stop();
             TearDownPeer();
             _discovery?.Stop();
+            _tray.Dispose();
+        }
+
+        // ── 트레이 ────────────────────────────────────────────
+
+        private readonly TrayIcon _tray;
+
+        // 트레이 메뉴 [종료] 로 끄는 중인가. (이때는 [X] 와 달리 트레이로 숨기지 않는다)
+        private bool _exiting;
+
+        // 트레이 아이콘 왼쪽 클릭 → 숨긴 창을 다시 띄운다.
+        private void ShowFromTray()
+        {
+            Show();
+
+            if (WindowState == WindowState.Minimized)
+                WindowState = WindowState.Normal;
+
+            // 다른 창 뒤에 숨어 있으면 앞으로 가져온다.
+            Activate();
+        }
+
+        // 프로그램을 끝낸다. (트레이 메뉴 [종료], 또는 창이 완전히 닫혔을 때)
+        //
+        // 숨긴 채로 시작해서 창이 한 번도 안 뜬 경우에도 확실히 끝나도록
+        // 창 닫기에 기대지 않고 정리 후 바로 Shutdown 한다.
+        public void ExitApp()
+        {
+            // Shutdown 이 창을 닫으면 Closed 에서 또 불린다. 두 번 하지 않는다.
+            if (_exiting)
+                return;
+
+            _exiting = true;
+            Cleanup();
+            System.Windows.Application.Current.Shutdown();
+        }
+
+
+        // ── 설정 (자동 실행·트레이·마지막 연결 기기) ───────────
+        //
+        // 어디에 저장하나
+        //   · Windows 시작 시 자동 실행 → 레지스트리 Run (AutoStart.cs). DB 에 따로 적지 않는다.
+        //   · 나머지                   → DB 의 app_setting 표 (이름 → 값)
+
+        private static class SettingKeys
+        {
+            public const string StartHidden = "start_hidden";   // "1" 이면 자동 실행 때 트레이에 숨긴 채로 시작
+            public const string CloseToTray = "close_to_tray";  // "1" 이면 [X] 를 눌러도 끄지 않고 트레이로 숨김
+            public const string LastTarget = "last_target";     // 마지막으로 내가 조종한 기기 ID. 켜면 이 기기에 자동 연결
+            public const string RunAsAdmin = "run_as_admin";    // "1" 이면 켤 때 관리자 권한으로 실행 (App.xaml.cs 도 읽는다)
+            public const string AutoStartTask = "autostart_task";       // "1" 이면 자동 실행을 작업 스케줄러로 등록해 둠
+            public const string AutoStartTaskPath = "autostart_task_path"; // 그때 등록한 실행 파일 경로 (폴더를 옮겼는지 확인용)
+        }
+
+        // App.xaml.cs 가 넣어준다. 켤 때 관리자 권한 확인 창에서 [아니요] 를 눌렀으면 true.
+        public bool ElevationDeclined { get; set; }
+
+        // 자동 실행 때 트레이에 숨긴 채로 시작할지. (App.xaml.cs 가 읽는다)
+        public bool StartHiddenEnabled => StartHiddenBox.IsChecked == true;
+
+        private void LoadSettings()
+        {
+            // 자동 실행은 두 가지 방식 중 하나로 켜져 있다.
+            //   일반 권한   → 레지스트리 Run      (AutoStart.IsEnabled 가 직접 확인)
+            //   관리자 권한 → 작업 스케줄러        (등록했다고 DB 에 적어둔 것으로 판단)
+            bool autoStartRun = AutoStart.IsEnabled();
+            bool autoStartTask = ReadSetting(SettingKeys.AutoStartTask) == "1";
+            bool autoStart = autoStartRun || autoStartTask;
+
+            // 프로그램 폴더를 옮겼으면 자동 실행 경로도 지금 위치로 고친다.
+            if (autoStartRun)
+                AutoStart.RefreshPathIfEnabled();
+
+            if (autoStartTask)
+                RefreshTaskPathIfNeeded();
+
+            AutoStartBox.IsChecked = autoStart;
+            StartHiddenBox.IsChecked = ReadSetting(SettingKeys.StartHidden) == "1";
+            StartHiddenBox.IsEnabled = autoStart;
+            CloseToTrayBox.IsChecked = ReadSetting(SettingKeys.CloseToTray) == "1";
+            RunAsAdminBox.IsChecked = ReadSetting(SettingKeys.RunAsAdmin) == "1";
+
+            UpdateAdminState();
+
+            if (ElevationDeclined)
+                ShowHint("관리자 권한 확인 창에서 [아니요] 를 눌러 일반 권한으로 실행 중입니다.", 8);
+
+            // 마지막으로 조종한 기기가 있으면, 검색에 잡히는 대로 자동 연결한다. (TryAutoConnect)
+            if (Guid.TryParse(ReadSetting(SettingKeys.LastTarget), out Guid target))
+            {
+                _autoTarget = target;
+                _autoConnectPending = true;
+                DiagLog.Write($"자동 연결 대기 | 마지막으로 조종한 기기 {target}");
+            }
+
+            DiagLog.Write($"설정 | 자동 실행 {autoStart}({(autoStartTask ? "작업 스케줄러" : "레지스트리")}) · 숨긴 채 시작 {StartHiddenBox.IsChecked} · " +
+                          $"닫으면 트레이 {CloseToTrayBox.IsChecked} · 관리자로 실행 {RunAsAdminBox.IsChecked} · 지금 관리자 {Elevation.IsElevated}");
+        }
+
+        // 지금 권한을 화면에 보여주고, 이미 관리자면 [관리자 권한으로 다시 시작] 을 잠근다.
+        private void UpdateAdminState()
+        {
+            bool elevated = Elevation.IsElevated;
+
+            AdminStateText.Text = elevated ? "지금: 관리자 권한으로 실행 중" : "지금: 일반 권한으로 실행 중";
+            RestartAdminButton.IsEnabled = !elevated;
+        }
+
+        // 작업 스케줄러에 등록한 경로가 지금 실행 파일과 다르면 다시 등록한다.
+        //
+        // 관리자 권한으로 실행 중일 때만 한다. (그래야 확인 창 없이 조용히 된다)
+        // 일반 권한이면 다음에 관리자 권한으로 켰을 때 고쳐진다.
+        private async void RefreshTaskPathIfNeeded()
+        {
+            string exe = Environment.ProcessPath ?? "";
+
+            if (!Elevation.IsElevated ||
+                string.Equals(ReadSetting(SettingKeys.AutoStartTaskPath), exe, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            string? error = await Task.Run(() => AutoStart.RegisterTask(out _));
+
+            if (error == null)
+            {
+                WriteSetting(SettingKeys.AutoStartTaskPath, exe);
+                DiagLog.Write($"자동 실행 경로 고침 (작업 스케줄러) | {exe}");
+            }
+        }
+
+        // 자동 실행을 원하는 상태로 맞춘다. (켜기/끄기 × 일반/관리자)
+        //
+        // 레지스트리와 작업 스케줄러 둘 다 켜져 있으면 로그인할 때 두 번 실행된다.
+        // 그래서 항상 둘 중 하나만 남긴다.
+        //
+        // 작업 스케줄러 등록·삭제는 관리자 권한이 필요해서 확인 창이 뜨고 몇 초 걸린다.
+        // 그동안 창이 멈추지 않게 화면 스레드 밖에서 한다. DB 는 끝난 뒤 화면 스레드에서 적는다.
+        //
+        // 성공하면 null, 실패하면 이유.
+        private async Task<string?> ApplyAutoStartAsync(bool enable, bool asAdmin)
+        {
+            bool taskRegistered = ReadSetting(SettingKeys.AutoStartTask) == "1";
+
+            SetSettingsEnabled(false);
+
+            try
+            {
+                if (!enable)
+                {
+                    string? runError = AutoStart.Set(false);
+
+                    if (runError != null)
+                        return runError;
+
+                    if (taskRegistered)
+                    {
+                        string? taskError = await Task.Run(() => AutoStart.UnregisterTask(out _));
+
+                        if (taskError != null)
+                            return "작업 스케줄러에서 지우지 못했습니다: " + taskError;
+
+                        WriteSetting(SettingKeys.AutoStartTask, null);
+                    }
+
+                    return null;
+                }
+
+                if (asAdmin)
+                {
+                    // 관리자 권한 → 작업 스케줄러에 넣고, 레지스트리 쪽은 지운다.
+                    string? taskError = await Task.Run(() => AutoStart.RegisterTask(out _));
+
+                    if (taskError != null)
+                        return "작업 스케줄러에 등록하지 못했습니다: " + taskError;
+
+                    WriteSetting(SettingKeys.AutoStartTask, "1");
+                    WriteSetting(SettingKeys.AutoStartTaskPath, Environment.ProcessPath ?? "");
+
+                    return AutoStart.Set(false);
+                }
+
+                // 일반 권한 → 작업 스케줄러 쪽을 먼저 지우고(실패하면 그대로 둔다), 레지스트리에 넣는다.
+                if (taskRegistered)
+                {
+                    string? taskError = await Task.Run(() => AutoStart.UnregisterTask(out _));
+
+                    if (taskError != null)
+                        return "작업 스케줄러에서 지우지 못했습니다: " + taskError;
+
+                    WriteSetting(SettingKeys.AutoStartTask, null);
+                }
+
+                return AutoStart.Set(true);
+            }
+            finally
+            {
+                SetSettingsEnabled(true);
+            }
+        }
+
+        // 자동 실행을 바꾸는 동안 설정 체크박스를 잠근다. (겹쳐 누르지 못하게)
+        private void SetSettingsEnabled(bool enabled)
+        {
+            AutoStartBox.IsEnabled = enabled;
+            RunAsAdminBox.IsEnabled = enabled;
+            StartHiddenBox.IsEnabled = enabled && AutoStartBox.IsChecked == true;
+        }
+
+        private string? ReadSetting(string key)
+        {
+            try
+            {
+                return _store?.GetSetting(key);
+            }
+            catch (Exception ex)
+            {
+                DiagLog.Write($"설정 읽기 실패 | {key} | {ex.Message}");
+                return null;
+            }
+        }
+
+        private void WriteSetting(string key, string? value)
+        {
+            if (_store == null)
+            {
+                ShowHint("저장소를 열지 못해서 설정을 저장할 수 없습니다.", 5);
+                return;
+            }
+
+            try
+            {
+                _store.SetSetting(key, value);
+            }
+            catch (Exception ex)
+            {
+                DiagLog.Write($"설정 저장 실패 | {key} | {ex.Message}");
+                ShowHint("설정을 저장하지 못했습니다: " + ex.Message, 5);
+            }
+        }
+
+        // 체크박스는 Click 으로 받는다. (Checked 는 코드에서 값을 넣을 때도 불려서 저장이 되풀이된다)
+
+        private async void AutoStartBox_Click(object sender, RoutedEventArgs e)
+        {
+            bool enable = AutoStartBox.IsChecked == true;
+            bool asAdmin = RunAsAdminBox.IsChecked == true;
+
+            if (enable && asAdmin)
+                ShowHint("관리자 권한 자동 실행을 등록합니다. Windows 확인 창에서 [예] 를 눌러주세요.", 10);
+
+            string? error = await ApplyAutoStartAsync(enable, asAdmin);
+
+            if (error != null)
+            {
+                // 못 바꿨으면 체크도 원래대로 돌린다. (화면과 실제가 달라지지 않게)
+                AutoStartBox.IsChecked = !enable;
+                ShowHint("자동 실행 설정을 바꾸지 못했습니다: " + error, 8);
+            }
+            else
+            {
+                ShowHint(enable ? "Windows 시작 시 자동으로 실행됩니다." : "자동 실행을 껐습니다.", 4);
+            }
+
+            // 자동 실행이 꺼져 있으면 "숨긴 채로 시작" 은 의미가 없어서 잠근다.
+            StartHiddenBox.IsEnabled = AutoStartBox.IsChecked == true;
+
+            DiagLog.Write($"설정 | 자동 실행 {AutoStartBox.IsChecked} (관리자 {asAdmin}) | {error ?? "성공"}");
+        }
+
+        // [관리자 권한으로 실행] 체크
+        //
+        // 켜면: 다음부터 켤 때 관리자 권한으로 실행한다. (App.xaml.cs 가 확인 창을 띄워 다시 실행)
+        //       자동 실행도 켜져 있으면 작업 스케줄러로 옮긴다. (로그인할 때 확인 창 없이 관리자로 켜지게)
+        // 끄면: 반대로 되돌린다.
+        private async void RunAsAdminBox_Click(object sender, RoutedEventArgs e)
+        {
+            bool asAdmin = RunAsAdminBox.IsChecked == true;
+
+            if (AutoStartBox.IsChecked == true)
+            {
+                ShowHint("자동 실행 방식을 바꿉니다. Windows 확인 창에서 [예] 를 눌러주세요.", 10);
+
+                string? error = await ApplyAutoStartAsync(true, asAdmin);
+
+                if (error != null)
+                {
+                    // 자동 실행 방식을 못 바꿨으면 이 설정도 되돌린다. (둘이 어긋나지 않게)
+                    RunAsAdminBox.IsChecked = !asAdmin;
+                    ShowHint("설정을 바꾸지 못했습니다: " + error, 8);
+                    DiagLog.Write($"설정 | 관리자로 실행 {asAdmin} 실패 | {error}");
+                    return;
+                }
+            }
+
+            WriteSetting(SettingKeys.RunAsAdmin, asAdmin ? "1" : "0");
+            DiagLog.Write($"설정 | 관리자로 실행 {asAdmin}");
+
+            ShowHint(asAdmin && !Elevation.IsElevated
+                ? "다음에 켤 때부터 관리자 권한으로 실행됩니다. 지금 바로 바꾸려면 [관리자 권한으로 다시 시작] 을 누르세요."
+                : asAdmin
+                    ? "관리자 권한으로 실행하도록 저장했습니다."
+                    : "다음에 켤 때부터 일반 권한으로 실행됩니다.", 8);
+        }
+
+        // [관리자 권한으로 다시 시작]
+        //
+        // 관리자 권한으로 새로 띄우고 지금 프로그램은 끝낸다.
+        // 새 프로그램은 지금 프로그램이 끝날 때까지 기다렸다가 시작한다. (포트가 겹치지 않게)
+        // 지금 연결은 끊긴다. 마지막으로 조종하던 기기면 새 프로그램이 다시 자동 연결한다.
+        private void RestartAdminButton_Click(object sender, RoutedEventArgs e)
+        {
+            string args = $"{Elevation.WaitPidArgument} {Environment.ProcessId}";
+
+            DiagLog.Write("관리자 권한으로 다시 시작 요청");
+
+            if (Elevation.StartSelfElevated(args, out bool cancelled, out string error))
+            {
+                ExitApp();
+                return;
+            }
+
+            ShowHint(cancelled
+                ? "관리자 권한 확인 창에서 [아니요] 를 눌러 다시 시작하지 않았습니다."
+                : "관리자 권한으로 다시 시작하지 못했습니다: " + error, 6);
+        }
+
+        private void StartHiddenBox_Click(object sender, RoutedEventArgs e)
+        {
+            WriteSetting(SettingKeys.StartHidden, StartHiddenBox.IsChecked == true ? "1" : "0");
+        }
+
+        private void CloseToTrayBox_Click(object sender, RoutedEventArgs e)
+        {
+            WriteSetting(SettingKeys.CloseToTray, CloseToTrayBox.IsChecked == true ? "1" : "0");
+        }
+
+
+        // ── 켜자마자 마지막 기기에 자동 연결 ───────────────────
+        //
+        // 마지막으로 내가 "조종한" 기기를 기억해 두었다가, 다음에 켰을 때
+        // 그 기기가 검색에 잡히면 코드 없이(저장된 기기 열쇠로) 자동으로 연결한다.
+        //
+        // 조종당하던 쪽은 따로 할 일이 없다. 조종하던 쪽이 자동으로 걸어오면
+        // 열쇠를 확인하고 받아준다. 그래서 두 PC 가 어느 순서로 켜지든 같은 방향으로 다시 이어진다.
+        //
+        // 그래서 "마지막 기기" 는 조종을 시작할 때 적고, 남이 나를 조종하기 시작하면 지운다.
+        // (안 지우면 예전에 내가 조종했던 기기와, 지금 나를 조종하던 기기가
+        //  켜자마자 서로에게 동시에 걸어서 둘 다 거절된다)
+        //
+        // 이번 실행에서 사용자가 [연결]·[연결 끊기] 를 직접 누르면 자동 연결은 그만둔다.
+
+        private Guid? _autoTarget;
+        private bool _autoConnectPending;
+        private bool _autoConnecting;
+        private int _autoTries;
+        private DateTime _autoNextTry = DateTime.MinValue;
+
+        // 자동 연결을 몇 번까지 해 볼지. 상대가 켜져 있는데도 안 되면(다른 기기와 연결 중 등) 그만둔다.
+        private const int AutoConnectMaxTries = 10;
+
+        // Tick 에서 0.3초마다 부른다. 조건이 맞을 때만 실제로 연결을 건다.
+        private void TryAutoConnect()
+        {
+            if (!_autoConnectPending || _autoConnecting || DateTime.Now < _autoNextTry)
+                return;
+
+            // 이미 무언가와 연결돼 있거나, 사용자가 코드 창을 띄워 둔 동안은 하지 않는다.
+            if (_session != null || IsBeingControlled() || _reconnecting || _pairDialog != null)
+                return;
+
+            DeviceItem? item = _devices.FirstOrDefault(d =>
+                d.DeviceId == _autoTarget && d.IsOnline && d.IsSaved && !d.IsLocked);
+
+            if (item == null)
+                return;     // 아직 상대가 안 켜졌거나 검색 전이다. 잡힐 때까지 기다린다.
+
+            // 열쇠가 없으면 코드를 물어야 하는데, 자동 연결은 창을 띄우지 않는다.
+            if (GetTokenOut(item) == null)
+            {
+                _autoConnectPending = false;
+                DiagLog.Write($"자동 연결 안 함 | {item.Name} | 저장된 기기 열쇠 없음 (코드로 한 번 연결해야 함)");
+                return;
+            }
+
+            _autoConnecting = true;
+            _autoTries++;
+            _autoNextTry = DateTime.Now.AddSeconds(10);
+
+            DiagLog.Write($"자동 연결 시도 {_autoTries}/{AutoConnectMaxTries} | {item.Name}");
+            ShowHint($"마지막으로 연결한 {item.Name} 에 자동으로 연결하는 중...", 4);
+
+            _ = AutoConnectAsync(item);
+        }
+
+        private async Task AutoConnectAsync(DeviceItem item)
+        {
+            try
+            {
+                await ConnectTo(item, interactive: false);
+            }
+            finally
+            {
+                _autoConnecting = false;
+
+                if (_session != null && _connectedItem == item)
+                {
+                    _autoConnectPending = false;
+                    DiagLog.Write($"자동 연결 성공 | {item.Name}");
+                }
+                else if (_autoTries >= AutoConnectMaxTries)
+                {
+                    _autoConnectPending = false;
+                    DiagLog.Write($"자동 연결 그만둠 | {item.Name} | {AutoConnectMaxTries}번 실패");
+                }
+            }
+        }
+
+        // 사용자가 직접 연결·끊기를 했으면 자동 연결은 그만둔다.
+        private void CancelAutoConnect(string why)
+        {
+            if (!_autoConnectPending)
+                return;
+
+            _autoConnectPending = false;
+            DiagLog.Write($"자동 연결 취소 | {why}");
         }
 
         // ── 방화벽 ────────────────────────────────────────────

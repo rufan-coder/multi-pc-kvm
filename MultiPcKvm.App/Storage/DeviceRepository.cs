@@ -21,6 +21,14 @@ namespace MultiPcKvm.App.Storage
     //    GetLayout(id)               저장된 배치. 없으면 null
     //    SaveLayout(layout)          배치 저장. 처음이면 201, 고쳤으면 200
     //
+    //  저장된 기기 열쇠 (device 테이블의 token_out, token_in)
+    //    GetTokenOut / SetTokenOut   이 기기에 연결할 때 낼 열쇠
+    //    GetTokenIn  / SetTokenIn    이 기기가 나에게 연결할 때 낼 열쇠
+    //
+    //  프로그램 설정 (app_setting 테이블, 이름 → 값)
+    //    GetSetting(이름)            없으면 null
+    //    SetSetting(이름, 값)        없으면 넣고 있으면 고친다. null 이면 지운다
+    //
     //  SQL 을 이 파일 밖으로 내보내지 않는다.
     //  화면(MainWindow)은 TrustedDevice 와 StoreResult 만 알고, SQL 은 모른다.
     //  나중에 저장 방식을 바꿔도 이 파일만 고치면 된다.
@@ -263,6 +271,113 @@ UPDATE device
             existing.LastSeenAt = now;
 
             return Update(existing);
+        }
+
+
+        // ═════════════════════════════════════════════════════
+        //  프로그램 설정 (app_setting)
+        // ═════════════════════════════════════════════════════
+        //
+        // 이름과 값을 글자로 저장하는 단순한 표다.
+        // 예) "close_to_tray" → "1",  "last_target" → "aa848e36-...."
+        // 어떤 이름을 쓰는지는 화면(MainWindow) 쪽 AppSettingKeys 에 모아 두었다.
+
+        public string? GetSetting(string key)
+        {
+            using SqliteConnection connection = _db.Open();
+            using SqliteCommand command = connection.CreateCommand();
+
+            command.CommandText = "SELECT setting_value FROM app_setting WHERE setting_key = $key;";
+            command.Parameters.AddWithValue("$key", key);
+
+            return command.ExecuteScalar() as string;
+        }
+
+        // value 가 null 이면 그 설정을 지운다. (기본값으로 돌아간다)
+        public StoreResult SetSetting(string key, string? value)
+        {
+            if (string.IsNullOrWhiteSpace(key))
+                return Fail(StoreResult.Invalid, "설정 이름이 비어 있습니다.");
+
+            using SqliteConnection connection = _db.Open();
+            using SqliteCommand command = connection.CreateCommand();
+
+            if (value == null)
+            {
+                command.CommandText = "DELETE FROM app_setting WHERE setting_key = $key;";
+                command.Parameters.AddWithValue("$key", key);
+                command.ExecuteNonQuery();
+                return Done(StoreResult.Ok, $"설정을 지웠습니다: {key}");
+            }
+
+            // 있으면 고치고 없으면 넣는다. (setting_key 가 PRIMARY KEY 라 ON CONFLICT 로 한 번에 된다)
+            command.CommandText = @"
+INSERT INTO app_setting (setting_key, setting_value, updated_at)
+VALUES ($key, $value, $now)
+ON CONFLICT (setting_key) DO UPDATE
+   SET setting_value = excluded.setting_value,
+       updated_at    = excluded.updated_at;";
+            command.Parameters.AddWithValue("$key", key);
+            command.Parameters.AddWithValue("$value", value);
+            command.Parameters.AddWithValue("$now", ToDb(DateTime.UtcNow));
+            command.ExecuteNonQuery();
+
+            return Done(StoreResult.Ok, $"설정을 저장했습니다: {key}");
+        }
+
+
+        // ═════════════════════════════════════════════════════
+        //  저장된 기기 열쇠 (코드 없이 연결)
+        // ═════════════════════════════════════════════════════
+        //
+        // 열쇠 = 64비트 무작위 수. 코드로 한 번 연결을 승인한 쪽이 만들어서 상대에게 준다.
+        //
+        //   token_out : 내가 그 기기에 연결할 때 낸다. (그 기기가 만들어 준 것)
+        //   token_in  : 그 기기가 나에게 연결할 때 내야 하는 값. (내가 만들어 준 것)
+        //
+        // 기기를 지우면(Delete) 줄째로 지워지므로 열쇠도 같이 사라진다.
+        // 그러면 다음에는 다시 코드를 입력해야 한다.
+
+        public long? GetTokenOut(Guid deviceId) => GetToken(deviceId, "token_out");
+
+        public long? GetTokenIn(Guid deviceId) => GetToken(deviceId, "token_in");
+
+        // null 을 넣으면 열쇠를 지운다. (다음부터 코드 입력)
+        public StoreResult SetTokenOut(Guid deviceId, long? token) => SetToken(deviceId, "token_out", token);
+
+        public StoreResult SetTokenIn(Guid deviceId, long? token) => SetToken(deviceId, "token_in", token);
+
+        // column 은 위 네 함수가 넘기는 고정 글자뿐이다. (사용자 입력이 SQL 에 들어가지 않는다)
+        private long? GetToken(Guid deviceId, string column)
+        {
+            using SqliteConnection connection = _db.Open();
+            using SqliteCommand command = connection.CreateCommand();
+
+            command.CommandText = $"SELECT {column} FROM device WHERE device_id = $id;";
+            command.Parameters.AddWithValue("$id", ToDb(deviceId));
+
+            object? value = command.ExecuteScalar();
+
+            // 줄이 없으면 null, 줄은 있는데 칸이 비었으면 DBNull
+            if (value == null || value is DBNull)
+                return null;
+
+            return Convert.ToInt64(value);
+        }
+
+        private StoreResult SetToken(Guid deviceId, string column, long? token)
+        {
+            using SqliteConnection connection = _db.Open();
+            using SqliteCommand command = connection.CreateCommand();
+
+            command.CommandText = $"UPDATE device SET {column} = $token WHERE device_id = $id;";
+            command.Parameters.AddWithValue("$id", ToDb(deviceId));
+            command.Parameters.AddWithValue("$token", token.HasValue ? (object)token.Value : DBNull.Value);
+
+            if (command.ExecuteNonQuery() == 0)
+                return Fail(StoreResult.NotFound, "저장되지 않은 기기라 열쇠를 저장할 수 없습니다.");
+
+            return Done(StoreResult.Ok, token.HasValue ? "열쇠를 저장했습니다." : "열쇠를 지웠습니다.");
         }
 
 

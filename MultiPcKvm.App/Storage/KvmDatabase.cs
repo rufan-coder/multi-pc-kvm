@@ -36,7 +36,8 @@ namespace MultiPcKvm.App.Storage
         // 버전 기록
         //   1 : 3주차 DDL
         //   2 : screen_layout 에 edge_offset 추가 (화면 배치를 칸이 아니라 자유 위치로)
-        public const int SchemaVersion = 2;
+        //   3 : device 에 token_out, token_in 추가 (저장된 기기는 코드 없이 연결)
+        public const int SchemaVersion = 3;
 
         public string FilePath { get; }
 
@@ -118,14 +119,12 @@ namespace MultiPcKvm.App.Storage
             // CREATE TABLE IF NOT EXISTS 는 테이블이 이미 있으면 아무것도 안 한다.
             // 그래서 예전에 만든 DB 에는 새 칸(edge_offset)이 저절로 생기지 않는다.
             // 칸이 없을 때만 추가한다. (새로 만든 DB 에는 위 DDL 로 이미 있다)
-            if (!HasColumn(connection, transaction, "screen_layout", "edge_offset"))
-            {
-                using SqliteCommand command = connection.CreateCommand();
-                command.Transaction = transaction;
-                command.CommandText =
-                    "ALTER TABLE screen_layout ADD COLUMN edge_offset INTEGER NOT NULL DEFAULT 0;";
-                command.ExecuteNonQuery();
-            }
+            AddColumnIfMissing(connection, transaction, "screen_layout", "edge_offset",
+                "INTEGER NOT NULL DEFAULT 0");
+
+            // 버전 2 이하 → 3 : 저장된 기기 열쇠 칸
+            AddColumnIfMissing(connection, transaction, "device", "token_out", "INTEGER");
+            AddColumnIfMissing(connection, transaction, "device", "token_in", "INTEGER");
 
             using (SqliteCommand command = connection.CreateCommand())
             {
@@ -135,6 +134,26 @@ namespace MultiPcKvm.App.Storage
             }
 
             transaction.Commit();
+        }
+
+        // 칸이 없을 때만 추가한다.
+        //
+        // table, column, type 은 이 파일 안에 적은 고정 글자만 넘긴다. (사용자 입력이 아님)
+        // ALTER TABLE 은 $이름 자리를 쓸 수 없어서 글자를 이어 붙인다.
+        private static void AddColumnIfMissing(
+            SqliteConnection connection,
+            SqliteTransaction transaction,
+            string table,
+            string column,
+            string type)
+        {
+            if (HasColumn(connection, transaction, table, column))
+                return;
+
+            using SqliteCommand command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = $"ALTER TABLE {table} ADD COLUMN {column} {type};";
+            command.ExecuteNonQuery();
         }
 
         // 테이블에 그 칸이 있는가. (PRAGMA table_info 는 칸마다 한 줄을 돌려준다. 1번째 값이 이름)
@@ -168,6 +187,9 @@ namespace MultiPcKvm.App.Storage
         //   그 동작을 지금 확인해두려면 테이블이 있어야 한다.
         public const string Ddl = @"
 -- 신뢰 기기 : 페어링을 통과한 PC 목록
+--   token_out : 이 기기에 연결할 때 코드 대신 낼 열쇠 (이 기기가 만들어 준 것). 버전 3.
+--   token_in  : 이 기기가 나에게 연결할 때 낼 열쇠 (내가 만들어 준 것). 버전 3.
+--               없으면(NULL) 코드를 입력해야 한다.
 CREATE TABLE IF NOT EXISTS device (
     device_id     TEXT    NOT NULL,
     device_name   TEXT    NOT NULL,
@@ -175,6 +197,8 @@ CREATE TABLE IF NOT EXISTS device (
     is_trusted    INTEGER NOT NULL DEFAULT 0,
     paired_at     TEXT    NOT NULL,
     last_seen_at  TEXT,
+    token_out     INTEGER,
+    token_in      INTEGER,
     CONSTRAINT device_pk PRIMARY KEY ( device_id ),
     CONSTRAINT device_is_trusted_ck CHECK ( is_trusted IN (0, 1) )
 );

@@ -7,10 +7,23 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
 
+    <!-- 트레이 아이콘(NotifyIcon) 때문에 켠다. 아래 ItemGroup 설명 참고. -->
+    <UseWindowsForms>true</UseWindowsForms>
+
     <!-- 화면 배율과 실행 권한을 지정한 파일.
          내용 설명은 app.manifest 안에 적어뒀다. -->
     <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
+
+  <!-- WinForms 는 트레이 아이콘(NotifyIcon) 하나 때문에 켠다.
+       WPF 에는 트레이 아이콘이 없다.
+       WinForms 를 켜면 System.Windows.Forms / System.Drawing 이 자동으로 using 되는데,
+       Application·Point·MouseEventArgs 같은 이름이 WPF 것과 겹쳐서 빌드가 깨진다.
+       그래서 자동 using 은 빼고, 트레이 코드에서만 전체 이름(System.Windows.Forms.NotifyIcon)으로 쓴다. -->
+  <ItemGroup>
+    <Using Remove="System.Windows.Forms" />
+    <Using Remove="System.Drawing" />
+  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\MultiPcKvm.App\MultiPcKvm.App.csproj" />

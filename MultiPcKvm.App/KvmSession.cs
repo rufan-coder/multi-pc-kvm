@@ -454,7 +454,11 @@ namespace MultiPcKvm.App
                 case MessageType.PairRequest:
                 case MessageType.PairResult:
                 case MessageType.Unpair:
-                    // 짝 맺기(코드 확인)는 창 쪽에서 처리한다.
+                case MessageType.HelloIdHigh:
+                case MessageType.HelloIdLow:
+                case MessageType.PairTokenRequest:
+                case MessageType.PairTokenGrant:
+                    // 짝 맺기(코드·열쇠 확인)는 창 쪽에서 처리한다.
                     //
                     // 여기서 안 걸러주면 아래 default 로 떨어져서
                     // 코드 숫자가 키 번호로 둔갑해 실제로 눌려버린다.
