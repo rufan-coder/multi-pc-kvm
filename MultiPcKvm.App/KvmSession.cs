@@ -405,8 +405,7 @@ namespace MultiPcKvm.App
         {
             try
             {
-                // 휠은 잠깐 우회해서 보낸다. (PeerSend.cs 설명 참고)
-                await PeerSend.SendAsync(_peer, message);
+                await _peer.SendAsync(message);
             }
             catch (Exception ex)
             {

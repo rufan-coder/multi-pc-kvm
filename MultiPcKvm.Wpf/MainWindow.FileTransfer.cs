@@ -127,24 +127,16 @@ namespace MultiPcKvm.Wpf
         //   · 내가 조종하는 중   : 내가 연결한 상대 (_session)
         // 둘 다 입력 줄(TCP)이 살아 있어야 한다.
         //
-        // 주소 비교의 한계는 화면 보기(CanViewScreen)와 같다.
-        // (PC 가 랜선·와이파이 두 주소를 가진 경우 다른 주소로 오면 거절될 수 있다)
+        // 주소는 "지금 연결된 입력 줄(TCP 45000)의 상대 실제 주소" 와 비교한다. (PeerConnection.ConnectedIpAddress)
+        // 화면 보기(CanViewScreen)와 같은 방식이다.
         private bool CanTransferWith(string ip)
         {
             PeerConnection? peer = _peer;
 
-            if (peer == null || !peer.IsTcpConnected)
+            if (peer == null || !peer.IsTcpConnected || (!_incomingPaired && _session == null))
                 return false;
 
-            // 조종당하는 중: 상대 주소는 검색에서 바로잡힌 _peerItem 쪽이 정확하다. (Pairing 의 "상대 기기 바로잡음")
-            if (_incomingPaired && string.Equals(_peerItem?.IpAddress, ip, StringComparison.OrdinalIgnoreCase))
-                return true;
-
-            // 조종하는 중: 내가 실제로 연결한 주소
-            if (_session != null && string.Equals(peer.IpAddress, ip, StringComparison.OrdinalIgnoreCase))
-                return true;
-
-            return false;
+            return string.Equals(peer.ConnectedIpAddress, ip, StringComparison.OrdinalIgnoreCase);
         }
 
         // 받은 파일을 어디에 저장할지. null 이면 받지 않는다.
@@ -330,8 +322,8 @@ namespace MultiPcKvm.Wpf
 
             try
             {
-                // 입력 줄로 "파일 골라 줘" 를 보낸다. (PeerSend: 새 종류라 잠깐 우회. PeerSend.cs 설명 참고)
-                await PeerSend.SendAsync(peer, new InputMessage { Type = MessageType.FileRequest });
+                // 입력 줄로 "파일 골라 줘" 를 보낸다.
+                await peer.SendAsync(new InputMessage { Type = MessageType.FileRequest });
 
                 ReportTransfer(
                     "상대 PC 화면에 '보낼 파일 고르기' 창을 띄웠습니다. 이 화면에서 골라 주세요. " +
@@ -392,7 +384,13 @@ namespace MultiPcKvm.Wpf
                 Topmost = true,
                 Width = 1,
                 Height = 1,
-                WindowStartupLocation = WindowStartupLocation.CenterScreen,
+
+                // 반드시 "주 모니터" 가운데에 띄운다.
+                // 화면 보기는 주 모니터만 보내므로(김기령님 ScreenSharer), 다른 모니터에 뜨면 조종하는 사람이 못 본다.
+                // (CenterScreen 은 마우스가 있는 모니터에 띄울 수 있어서 쓰지 않는다)
+                WindowStartupLocation = WindowStartupLocation.Manual,
+                Left = SystemParameters.PrimaryScreenWidth / 2,
+                Top = SystemParameters.PrimaryScreenHeight / 2,
             };
 
             _fileRequestOwner = owner;
@@ -425,7 +423,8 @@ namespace MultiPcKvm.Wpf
             }
 
             // 고르는 동안 연결이 끊겼을 수 있다. 다시 확인한다.
-            string? ip = _peerItem?.IpAddress;
+            // 보낼 곳은 지금 나를 조종 중인 PC 의 실제 주소 (입력 줄의 상대 주소)
+            string? ip = _peer?.ConnectedIpAddress;
 
             if (ip == null || !CanTransferWith(ip))
             {

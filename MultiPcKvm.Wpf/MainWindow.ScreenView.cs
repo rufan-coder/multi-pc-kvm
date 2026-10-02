@@ -83,26 +83,35 @@ namespace MultiPcKvm.Wpf
             _sharer = null;
         }
 
+        // 마지막으로 기록한 화면 보기 허락 결과 (같은 결과면 다시 기록하지 않는다)
+        private string? _lastViewDecision;
+
         // 내 화면을 보여줘도 되는가. (영상 쪽이 요청을 받을 때 부른다. 어느 스레드에서든 온다)
         //
         // "코드(또는 저장된 기기 열쇠)를 통과해서 지금 나를 조종 중인 PC" 일 때만 허락한다.
         // 이게 없으면 같은 공유기에 있는 누구나 내 화면을 볼 수 있다.
         //
-        // IP 비교는 그 PC 가 검색에 잡힌 주소로 한다.
-        // (PC 가 랜선·와이파이 두 주소를 가진 경우 다른 주소로 요청하면 거절될 수 있다.
-        //  연결된 TCP 줄의 상대 주소를 PeerConnection 이 알려주면 그걸로 바꾸는 게 더 정확하다)
+        // IP 비교는 "지금 연결된 입력 줄(TCP 45000)의 상대 실제 주소" 로 한다. (PeerConnection.ConnectedIpAddress)
+        // 검색에 잡힌 주소와 달리, PC 가 랜선·와이파이 두 주소를 가진 경우에도 정확하다.
+        //
+        // 영상 쪽은 보내는 동안 1초마다 이걸 다시 부른다. (조종이 끝나면 바로 멈추려고)
+        // 그래서 기록은 결과가 바뀔 때만 남긴다. 매번 남기면 보는 동안 1초에 한 줄씩 쌓인다.
         private bool CanViewScreen(string ip)
         {
-            DeviceItem? controller = _peerItem;
             PeerConnection? peer = _peer;
+            string? controllerIp = peer?.ConnectedIpAddress;
 
             bool allowed =
                 _incomingPaired &&
                 peer != null && peer.IsTcpConnected &&
-                controller != null &&
-                string.Equals(controller.IpAddress, ip, StringComparison.OrdinalIgnoreCase);
+                controllerIp != null &&
+                string.Equals(controllerIp, ip, StringComparison.OrdinalIgnoreCase);
 
-            DiagLog.Write($"화면 보기 요청 | {ip} | {(allowed ? "허락" : "거절")} (조종 중인 PC {controller?.IpAddress ?? "없음"})");
+            string decision = $"{ip} | {(allowed ? "허락" : "거절")} (조종 중인 PC {controllerIp ?? "없음"})";
+
+            // 여러 스레드에서 올 수 있어서 바꿔 끼우기(Exchange)로 비교한다.
+            if (Interlocked.Exchange(ref _lastViewDecision, decision) != decision)
+                DiagLog.Write("화면 보기 허락 확인 | " + decision);
 
             return allowed;
         }
@@ -133,8 +142,7 @@ namespace MultiPcKvm.Wpf
                 item.Name,
                 ip,
                 ScreenShareFactory.CreateViewer(),
-                // 휠은 잠깐 우회해서 보낸다. (MultiPcKvm.App 의 PeerSend.cs 설명 참고)
-                send: message => _peer != null ? PeerSend.SendAsync(_peer, message) : Task.CompletedTask,
+                send: message => _peer != null ? _peer.SendAsync(message) : Task.CompletedTask,
                 remoteSize: RemoteScreenSize,
                 setKeyboardToRemote: SetViewerKeyboard,
                 // 파일 버튼. (MainWindow.FileTransfer.cs)
