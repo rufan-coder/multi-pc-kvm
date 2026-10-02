@@ -1,5 +1,6 @@
 ﻿using MultiPcKvm.Common;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
@@ -94,6 +95,24 @@ namespace MultiPcKvm.Network.Discovery
 
         // 마지막으로 본 어댑터 목록 버전 (바뀌면 "네트워크가 바뀐 직후" 로 본다)
         private int _seenAdapterVersion = -1;
+
+        // ── 최근에 대답한(또는 검색 요청을 보낸) 상대 주소 ──
+        //
+        // 브로드캐스트를 막는 망(학교·회사 와이파이)에서는 IP 하나씩 보내기로만 서로를 찾는다.
+        // 그게 45초에 한 번이 되면 WPF 의 "12초 대답 없으면 오프라인" 때문에 목록이 깜빡인다.
+        // 그래서 최근 5분 안에 대답한 주소에는 쉬는 회차에도 매번 DISCOVER 를 직접 보낸다.
+        // (기기 몇 대뿐이라 패킷 몇 개이고, 있는 PC 라 ARP 도 거의 안 생긴다)
+        //
+        // 키: 상대 IP / 값: 마지막으로 들은 시각, 들어온 내 어댑터
+        private readonly ConcurrentDictionary<uint, RecentPeer> _recentPeers =
+            new ConcurrentDictionary<uint, RecentPeer>();
+
+        private static readonly TimeSpan RecentPeerLifetime = TimeSpan.FromMinutes(5);
+
+        private sealed record RecentPeer(
+            IPAddress Address,
+            DateTime LastHeardUtc,
+            LocalAdapterAddress? Local);
 
         // 검색된 PC가 발견될 때 발생
         public event Action<DiscoveredPc>? PcDiscovered;
@@ -637,11 +656,57 @@ namespace MultiPcKvm.Network.Discovery
             }
 
 
+            // -----------------------------------------------------
+            // 4) 최근 5분 안에 대답한 주소에는 매번 직접 보낸다.
+            //
+            //    브로드캐스트가 막힌 망에서도 아는 기기는 3초마다 확인되므로
+            //    목록이 오프라인↔온라인으로 깜빡이지 않는다.
+            //    이번 회차에 3) 에서 이미 보낸 주소는 건너뛴다.
+            // -----------------------------------------------------
+
+            int recentTotal = 0;
+            int recentSent = 0;
+
+            foreach (KeyValuePair<uint, RecentPeer> pair in _recentPeers)
+            {
+                RecentPeer peer = pair.Value;
+
+                // 오래된 주소는 잊는다.
+                if (nowUtc - peer.LastHeardUtc > RecentPeerLifetime)
+                {
+                    _recentPeers.TryRemove(pair);
+                    continue;
+                }
+
+                // 내 주소이거나 이번에 이미 보냈으면 건너뛴다.
+                if (myAddresses.Contains(pair.Key) || !seenTargets.Add(pair.Key))
+                    continue;
+
+                recentTotal++;
+
+                // 그 상대가 들어온 어댑터로 보낸다. (169.254 어댑터가 여럿일 때 대비)
+                UdpClient sender =
+                    GetAdapterSocket(peer.Local)?.Client ?? client;
+
+                int n = await SendToAllAsync(
+                    sender,
+                    data,
+                    new List<IPAddress> { peer.Address },
+                    ex => lastSendError = ex);
+
+                if (n < 0 && sender == client)
+                    return;     // 수신용 소켓이 닫힘 = Stop() 도중
+
+                if (n > 0)
+                    recentSent += n;
+            }
+
             Console.WriteLine(
                 $"LAN PC 검색 요청 전송 " +
                 $"(Broadcast {(broadcastError == null ? "성공" : "실패")}, " +
                 $"망별 Broadcast {subnetSent}/{subnetTotal}, " +
-                $"직접 {(sweepNow ? $"{unicastSent}/{unicastTotal}" : "이번엔 쉼")})");
+                $"직접 {(sweepNow ? $"{unicastSent}/{unicastTotal}" : "이번엔 쉼")}, " +
+                $"최근 기기 {recentSent}/{recentTotal})");
 
 
             // -----------------------------------------------------
@@ -654,7 +719,8 @@ namespace MultiPcKvm.Network.Discovery
             bool anySent =
                 broadcastError == null ||
                 subnetSent > 0 ||
-                unicastSent > 0;
+                unicastSent > 0 ||
+                recentSent > 0;
 
             if (anySent)
             {
@@ -1042,6 +1108,14 @@ namespace MultiPcKvm.Network.Discovery
                 data,
                 data.Length,
                 received.Remote);
+
+
+            // 검색 요청을 보낸 쪽도 "발견" 으로 알린다.
+            //
+            // DISCOVER|ID|이름|포트 에 RESPONSE 와 같은 정보가 다 있다.
+            // 그래서 나중에 켠 PC 의 요청 한 번으로 먼저 켠 PC 도 바로 상대를 찾는다.
+            // (직접 탐색이 45초에 한 번이어도 기다리지 않는다)
+            ReportDiscovered(parts, received, "검색 요청");
         }
 
 
@@ -1052,6 +1126,24 @@ namespace MultiPcKvm.Network.Discovery
             string[] parts,
             Received received)
         {
+            ReportDiscovered(parts, received, "응답");
+        }
+
+
+        // ---------------------------------------------------------
+        // 상대 PC 를 찾았다고 알린다. (RESPONSE, DISCOVER 공용)
+        //
+        //   parts : [종류, ID, 이름, TCP 포트]
+        //   how   : 로그용 ("응답" / "검색 요청")
+        //
+        // 같은 PC 가 응답·요청으로 여러 번 알려질 수 있지만
+        // DeviceId 가 같으므로 WPF 목록에는 하나로 합쳐진다.
+        // ---------------------------------------------------------
+        private void ReportDiscovered(
+            string[] parts,
+            Received received,
+            string how)
+        {
             if (parts.Length < 4)
                 return;
 
@@ -1060,7 +1152,7 @@ namespace MultiPcKvm.Network.Discovery
             string portText = parts[3];
 
 
-            // 혹시 내 응답이면 무시
+            // 혹시 내 것이면 무시
             if (deviceIdText == _deviceId.ToString())
                 return;
 
@@ -1075,7 +1167,9 @@ namespace MultiPcKvm.Network.Discovery
 
             if (!int.TryParse(
                     portText,
-                    out int tcpPort))
+                    out int tcpPort) ||
+                tcpPort < 1 ||
+                tcpPort > 65535)
             {
                 return;
             }
@@ -1090,18 +1184,30 @@ namespace MultiPcKvm.Network.Discovery
             }
 
 
+            // 최근에 들은 주소로 기억 → 다음 검색부터 매번 직접 보낸다. (4번)
+            IPAddress remoteAddress = received.Remote.Address.IsIPv4MappedToIPv6
+                ? received.Remote.Address.MapToIPv4()
+                : received.Remote.Address;
+
+            if (remoteAddress.AddressFamily == AddressFamily.InterNetwork)
+            {
+                _recentPeers[LocalRoutes.ToUInt32(remoteAddress)] =
+                    new RecentPeer(remoteAddress, DateTime.UtcNow, received.Local);
+            }
+
+
             DiscoveredPc pc = new DiscoveredPc
             {
                 DeviceId = deviceId,
                 ComputerName = computerName,
-                IpAddress = received.Remote.Address.ToString(),
+                IpAddress = remoteAddress.ToString(),
                 TcpPort = tcpPort,
                 LocalAddress = received.Local?.Address.ToString() ?? string.Empty
             };
 
 
             Console.WriteLine(
-                $"PC 발견: {pc.ComputerName} " +
+                $"PC 발견 ({how}): {pc.ComputerName} " +
                 $"({pc.IpAddress}:{pc.TcpPort}, 내 어댑터 {(pc.LocalAddress == "" ? "?" : pc.LocalAddress)})");
 
 
