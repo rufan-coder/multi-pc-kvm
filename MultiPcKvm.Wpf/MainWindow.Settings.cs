@@ -61,6 +61,14 @@ namespace MultiPcKvm.Wpf
             _tray.Dispose();
             StopScreenSharing();
             StopFileTransfer();
+
+            // 커서 숨김 창도 닫는다. (커서가 숨겨진 채로 끝나지 않게)
+            _cursorHider?.Close();
+            _cursorHider = null;
+
+            // 마지막으로 남은 기록을 파일에 다 쓰고 끝낸다. (맨 마지막에)
+            DiagLog.Write("프로그램 끝냄");
+            DiagLog.Stop();
         }
 
         // ── 트레이 ────────────────────────────────────────────

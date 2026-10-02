@@ -410,6 +410,11 @@ namespace MultiPcKvm.Wpf
                 // 가로채기는 따로 들고 있는다. 화면 보기 창에서 키보드만 삼킬 때 쓴다. (MainWindow.ScreenView.cs)
                 _capture = new WindowsInputCapture();
 
+                // 커서가 상대 PC 로 넘어가면(삼키기 켜짐) 내 PC 커서를 숨기고, 돌아오면 다시 보인다.
+                // 알림은 후킹 스레드에서 올 수 있어서 화면 스레드로 넘기기만 한다. (후킹 함수는 짧아야 한다)
+                WindowsInputCapture capture = _capture;
+                capture.SwallowInputChanged += on => Dispatcher.BeginInvoke(() => UpdateCursorHider(capture));
+
                 _session = new KvmSession(
                     _capture,
                     new WindowsInputSender(),
@@ -622,6 +627,9 @@ namespace MultiPcKvm.Wpf
             _session?.Stop();
             _session = null;
 
+            // 커서를 숨겨 두었으면 바로 다시 보이게 한다. (삼키기가 풀리며 알림도 오지만 기다리지 않는다)
+            _cursorHider?.Hide();
+
             // 화면 보기 창도 닫는다. (창 위 입력을 상대가 더 이상 받아주지 않는다)
             CloseViewer();
 
@@ -723,6 +731,33 @@ namespace MultiPcKvm.Wpf
             // 다른 기기와 대기 상태를 새로 만들 것이므로, 앞 상대의 화면 크기는 잊는다.
             _peerScreenWidth = 0;
             _peerScreenHeight = 0;
+        }
+
+
+        // ── 내 PC 커서 숨기기 ──────────────────────────────────
+        //
+        // 커서가 상대 PC 로 넘어가 있는 동안 내 PC 의 커서는 주 모니터 한가운데에 묶여 있다.
+        // 그게 화면에 멈춰 보이지 않게 숨긴다. 방법은 CursorHider.cs 설명 참고.
+
+        private CursorHider? _cursorHider;
+
+        // 지금 상태에 맞춰 숨기거나 보인다. (화면 스레드)
+        //
+        // 알림이 늦게 도착할 수 있으므로, 받은 값이 아니라 "지금" 삼키는 중인지를 다시 본다.
+        // 끝난 세션의 늦은 알림이 지금 세션의 커서를 숨기지 않게, 지금 쓰는 가로채기인지도 확인한다.
+        private void UpdateCursorHider(WindowsInputCapture capture)
+        {
+            bool hide = capture == _capture && _session != null && capture.SwallowInput;
+
+            if (hide)
+            {
+                _cursorHider ??= new CursorHider();
+                _cursorHider.Show(capture.AnchorX, capture.AnchorY);
+            }
+            else if (_capture == null || !_capture.SwallowInput)
+            {
+                _cursorHider?.Hide();
+            }
         }
 
 

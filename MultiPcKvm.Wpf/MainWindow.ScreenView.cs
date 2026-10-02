@@ -142,7 +142,7 @@ namespace MultiPcKvm.Wpf
                 item.Name,
                 ip,
                 ScreenShareFactory.CreateViewer(),
-                send: message => _peer != null ? _peer.SendAsync(message) : Task.CompletedTask,
+                send: SendViewerInputAsync,
                 remoteSize: RemoteScreenSize,
                 setKeyboardToRemote: SetViewerKeyboard,
                 // 파일 버튼. (MainWindow.FileTransfer.cs)
@@ -150,8 +150,44 @@ namespace MultiPcKvm.Wpf
                 requestFile: RequestFilesFromPeer);
 
             // 창 주인(Owner)은 두지 않는다. 메인 창을 트레이로 숨겨도 이 창은 남아 있어야 한다.
-            _viewerWindow.Closed += (s, args) => _viewerWindow = null;
+            _viewerWindow.Closed += (s, args) =>
+            {
+                _viewerWindow = null;
+                _viewerLastMove = null;     // 다음 창에서 옛 위치로 클릭이 가지 않게
+            };
             _viewerWindow.Show();
+        }
+
+        // 화면 보기 창의 마지막 이동. (클릭·휠 직전에 TCP 로 한 번 더 보내려고)
+        private InputMessage? _viewerLastMove;
+
+        // 화면 보기 창의 마우스·키보드를 상대에게 보낸다. (화면 스레드에서 불린다)
+        //
+        // 이동은 빠른 길(UDP), 클릭·휠은 확실한 길(TCP)로 따로 가서 도착 순서가 보장되지 않는다.
+        // 창은 "이동 → 누르기" 순서로 보내지만, 누르기가 먼저 도착하면 옮기기 전 자리에 찍힌다.
+        // 그래서 클릭·휠 바로 앞에 마지막 위치를 같은 TCP 줄로 한 번 더 보낸다. (같은 줄 안에서는 순서가 지켜진다)
+        // 일반 조종(KvmSession)도 같은 방법을 쓴다.
+        private async Task SendViewerInputAsync(InputMessage message)
+        {
+            PeerConnection? peer = _peer;
+
+            if (peer == null)
+                return;
+
+            if (message.Type == MessageType.MouseMove)
+            {
+                _viewerLastMove = message;
+                await peer.SendAsync(message);
+                return;
+            }
+
+            if ((message.Type == MessageType.MouseButton || message.Type == MessageType.MouseWheel) &&
+                _viewerLastMove is InputMessage position)
+            {
+                await peer.Tcp.SendAsync(position);
+            }
+
+            await peer.SendAsync(message);
         }
 
         // 상대 화면 해상도. 연결 직후 상대가 알려준 값(ScreenInfo), 모르면 지금까지 아는 값.

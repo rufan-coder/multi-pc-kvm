@@ -16,8 +16,10 @@ namespace MultiPcKvm.Windows
     //   2단계        : 마우스 추가                                    ✔ 완료
     //   3단계        : 삼키기 — 키보드                              ✔ 완료
     //   4단계        : 마우스 삼키기 + 커서 묶어두기 + 이동량 계산    ✔ 완료
-    //   5단계 (지금) : 자동 복구 — 신호가 끊기면 삼키기가 저절로 풀림
-    //   6단계        : 커서 숨기기 (투명 창이 필요해서 WPF 화면 만들 때 함께)
+    //   5단계        : 자동 복구 — 신호가 끊기면 삼키기가 저절로 풀림  ✔ 완료
+    //   6단계        : 커서 숨기기                                    ✔ 완료
+    //                  이 클래스는 삼키기를 켜고 끌 때 알려주기만 한다. (SwallowInputChanged)
+    //                  실제로 숨기는 건 WPF 의 CursorHider (투명 창이 필요해서)
     // ─────────────────────────────────────────────────────────
     public class WindowsInputCapture : IInputCapture
     {
@@ -68,6 +70,7 @@ namespace MultiPcKvm.Windows
                     Win32.SetCursorPos(_anchorX, _anchorY);
 
                     _swallowInput = true;
+                    RaiseSwallowInputChanged(true);
                     return;
                 }
 
@@ -77,12 +80,39 @@ namespace MultiPcKvm.Windows
                     // ★ 먼저 끄고 나서 옮겨야 한다. 켜진 채로 옮기면 막힌다.
                     _swallowInput = false;
                     Win32.SetCursorPos(_savedX, _savedY);
+                    RaiseSwallowInputChanged(false);
                     return;
                 }
 
                 _swallowInput = value;
             }
         }
+
+        // 마우스 삼키기를 켜거나 껐을 때 알려준다. (true = 켬)
+        //
+        // WPF 가 이걸 받아서 내 PC 의 커서를 숨기고 보인다. (CursorHider)
+        // 상대 PC 로 넘어갈 때, 돌아올 때, 자동 복구로 풀릴 때, 끝낼 때 모두 여기로 온다.
+        //
+        // ★ 후킹 스레드에서 불릴 수 있다. 받는 쪽은 오래 걸리는 일을 하면 안 된다.
+        //   (WPF 는 Dispatcher.BeginInvoke 로 화면 스레드에 넘기기만 한다)
+        public event Action<bool>? SwallowInputChanged;
+
+        private void RaiseSwallowInputChanged(bool on)
+        {
+            try
+            {
+                SwallowInputChanged?.Invoke(on);
+            }
+            catch
+            {
+                // 알림 받는 쪽 오류로 삼키기가 꼬이면 안 된다.
+            }
+        }
+
+        // 삼키는 동안 커서를 묶어두는 자리 (주 모니터 한가운데, 실제 픽셀).
+        // 커서를 숨기는 투명 창을 이 자리에 띄운다.
+        public int AnchorX => _anchorX;
+        public int AnchorY => _anchorY;
 
         // ── 키보드만 삼키기 (화면 보기 창) ────────────────────
         //
@@ -141,6 +171,10 @@ namespace MultiPcKvm.Windows
         private Thread? _watchdogThread;
         private volatile bool _watchdogRunning;
 
+        // 감시 스레드를 바로 깨워서 끝내는 신호.
+        // 예전에는 0.2초씩 자고 있어서, 끝낼 때(연결 끊기) 최대 0.2초를 기다렸다.
+        private readonly ManualResetEventSlim _watchdogStop = new ManualResetEventSlim(false);
+
         // "아직 정상입니다" 신호.
         // 삼키기를 켜둔 동안 주기적으로 불러줘야 한다.
         public void KeepAlive()
@@ -156,7 +190,9 @@ namespace MultiPcKvm.Windows
         {
             while (_watchdogRunning)
             {
-                Thread.Sleep(200);
+                // 0.2초 기다린다. 그 사이 Stop() 이 신호를 주면 바로 깬다.
+                if (_watchdogStop.Wait(200))
+                    break;
 
                 // 삼키는 중이 아니면 감시할 게 없다.
                 if (!_swallowInput && !_swallowKeyboard)
@@ -236,6 +272,7 @@ namespace MultiPcKvm.Windows
             _ready.Wait(2000);
 
             // 감시 스레드도 같이 띄운다.
+            _watchdogStop.Reset();
             _watchdogRunning = true;
             _watchdogThread = new Thread(WatchdogMain);
             _watchdogThread.IsBackground = true;
@@ -250,6 +287,7 @@ namespace MultiPcKvm.Windows
             SwallowInput = false;
 
             _watchdogRunning = false;
+            _watchdogStop.Set();
             _watchdogThread?.Join(500);
             _watchdogThread = null;
 

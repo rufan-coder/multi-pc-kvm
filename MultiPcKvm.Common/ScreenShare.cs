@@ -24,8 +24,14 @@ namespace MultiPcKvm.Common
 
     // 디코딩이 끝난 화면 한 장.
     //
-    // 픽셀 형식은 BGRA 32비트 (한 픽셀 4바이트: 파랑·초록·빨강·투명도 순).
-    // WPF 의 WriteableBitmap(Bgra32) 에 그대로 복사하므로 변환이 필요 없다.
+    // 픽셀 형식은 32비트 (한 픽셀 4바이트: 파랑·초록·빨강·남는 바이트 순).
+    // WPF 는 Bgr32 로 그린다. 네 번째 바이트는 보지 않으므로 아무 값이어도 된다. (255 로 채울 필요 없음)
+    //
+    // DirtyRects: 직전 화면에서 바뀐 곳들. (선택)
+    //   있으면 WPF 는 그 부분만 복사하고 그 부분만 다시 그린다. (화면 일부만 바뀔 때 훨씬 가볍다)
+    //   null 이면 화면 전체가 바뀐 것으로 본다. (예전처럼 전체 복사)
+    //   해상도가 바뀐 첫 장은 null 로 주거나 전체 칸을 줘야 한다.
+    //   Pixels 는 항상 "화면 전체" 여야 한다. (바뀐 칸만 담은 배열이 아니다)
     //
     // 크기는 상대 화면 해상도와 달라도 된다. (예: 대역폭 때문에 절반 크기로 보냄)
     // WPF 는 창 크기에 맞춰 늘리거나 줄여서 그리고,
@@ -33,12 +39,22 @@ namespace MultiPcKvm.Common
     public sealed class VideoFrame
     {
         public VideoFrame(int width, int height, int stride, byte[] pixels)
+            : this(width, height, stride, pixels, null)
+        {
+        }
+
+        public VideoFrame(int width, int height, int stride, byte[] pixels, IReadOnlyList<FrameRect>? dirtyRects)
         {
             Width = width;
             Height = height;
             Stride = stride;
             Pixels = pixels;
+            DirtyRects = dirtyRects;
         }
+
+        // 직전 화면에서 바뀐 곳들. null 이면 전체가 바뀐 것. (위 설명)
+        // 이벤트가 돌아온 뒤에는 WPF 가 쓰지 않으므로, 영상 쪽이 같은 목록을 다시 써도 된다.
+        public IReadOnlyList<FrameRect>? DirtyRects { get; }
 
         // 가로·세로 픽셀 수
         public int Width { get; }
@@ -50,6 +66,10 @@ namespace MultiPcKvm.Common
         // 픽셀 데이터. 길이는 Stride × Height 이상이어야 한다.
         public byte[] Pixels { get; }
     }
+
+
+    // 화면 안의 네모 한 칸 (픽셀). 바뀐 곳을 알려줄 때 쓴다.
+    public readonly record struct FrameRect(int X, int Y, int Width, int Height);
 
 
     // 조종하는 쪽: 상대 화면 받기

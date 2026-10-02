@@ -30,6 +30,7 @@ namespace MultiPcKvm.Wpf
     //    MainWindow.ScreenView.cs      화면 보기 (상대 화면 보면서 조종)
     //    MainWindow.FileTransfer.cs    파일 보내기 · 받기 (화면 보기 창의 버튼)
     //    DiagLog.cs                    진단 기록 (kvm-log.txt)
+    //    CursorHider.cs                커서가 상대 PC 로 넘어가 있는 동안 내 PC 커서 숨기기
     //
     //  나눌 때 코드는 옮기기만 하고 한 줄도 바꾸지 않았다.
     // ─────────────────────────────────────────────────────────────
@@ -193,6 +194,9 @@ namespace MultiPcKvm.Wpf
             // 규칙을 수백 개 읽느라 시간이 걸릴 수 있어서 기다리지 않고 따로 돌린다.
             _ = CheckFirewallAsync();
 
+            // 네트워크가 바뀌면 방화벽을 다시 확인하도록 알림을 받는다. (Tick 9번)
+            WatchNetworkChanges();
+
             try
             {
                 _discovery = new LanDiscovery();
@@ -203,7 +207,10 @@ namespace MultiPcKvm.Wpf
                 //       화면을 직접 건드리면 안 되므로 Dispatcher 로 넘긴다.
                 _discovery.PcDiscovered += pc =>
                 {
-                    Dispatcher.Invoke(() => OnDeviceFound(pc));
+                    // BeginInvoke: 화면 스레드에 맡기고 바로 돌아온다.
+                    // (예전 Invoke 는 화면 스레드가 처리할 때까지 검색 받기 스레드를 붙잡아 두었다.
+                    //  창이 바쁠 때 다음 대답 받기가 그만큼 밀렸다) 순서는 그대로 지켜진다.
+                    Dispatcher.BeginInvoke(() => OnDeviceFound(pc));
                 };
 
                 // 검색 도중 오류가 나면 화면에 띄운다.
@@ -494,15 +501,28 @@ namespace MultiPcKvm.Wpf
             // 8) 켜자마자 마지막으로 조종한 기기에 자동 연결 (조건이 맞을 때만)
             TryAutoConnect();
 
-            // 9) 방화벽 상태를 1분마다 다시 확인한다.
+            // 9) 방화벽 상태를 다시 확인한다.
             //
             //    와이파이 → 핫스팟처럼 네트워크를 바꾸면 네트워크 종류(개인/공용)가 바뀌어서
             //    아까는 허용이던 게 지금은 막힐 수 있다. 프로그램을 다시 켜지 않아도 알 수 있게 한다.
+            //
+            //    · 네트워크가 바뀌면 3초 뒤에 바로 확인한다. (바뀐 직후에는 종류가 아직 안 정해졌을 수 있어서 3초)
+            //    · 그 밖에는 5분마다 한 번. (누가 방화벽 설정을 직접 바꾼 경우 대비)
+            //    예전에는 1분마다 했는데, 규칙 수백 개를 하나씩 읽는 일이라 배터리·CPU 를 계속 썼다.
+            //    네트워크가 바뀔 때 바로 보므로 오히려 더 빨리 알아챈다.
             _firewallCount++;
 
-            if (_firewallCount >= 200)      // 0.3초 × 200 = 60초
+            long changedAt = Interlocked.Read(ref _networkChangedAt);
+            bool networkChanged = changedAt != 0 && Environment.TickCount64 - changedAt > 3000;
+
+            if (_firewallCount >= 1000 || networkChanged)      // 0.3초 × 1000 = 5분
             {
                 _firewallCount = 0;
+
+                // 확인하는 사이 또 바뀌었으면 그 알림은 남겨 둔다. (다음 Tick 에서 한 번 더 본다)
+                if (networkChanged)
+                    Interlocked.CompareExchange(ref _networkChangedAt, 0, changedAt);
+
                 _ = CheckFirewallAsync();
             }
         }
@@ -527,7 +547,11 @@ namespace MultiPcKvm.Wpf
             int round = ++_discoverRound;
             _discoverWatch.Restart();
 
-            Task task = _discovery.DiscoverAsync();
+            // 화면 스레드 밖에서 돌린다.
+            // 검색 한 번에 패킷을 수백 개 보내는데, 대부분 바로 끝나는 보내기라
+            // 화면 스레드에서 부르면 그 전부가 화면 스레드에서 돌아서 창이 잠깐씩 멈췄다.
+            LanDiscovery discovery = _discovery;
+            Task task = Task.Run(() => discovery.DiscoverAsync());
             _discoverTask = task;
 
             // 끝났을 때 기록한다. (화면 스레드를 붙잡지 않으려고 ContinueWith)

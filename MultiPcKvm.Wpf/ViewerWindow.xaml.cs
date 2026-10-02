@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;   // Marshal.Copy (판의 메모리에 직접 복사)
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Interop;
@@ -57,17 +58,35 @@ namespace MultiPcKvm.Wpf
         private readonly Action<bool> _setKeyboardToRemote;
 
         // 그리는 판. 영상 크기가 바뀔 때만 새로 만든다.
+        //
+        // Bgr32 로 그린다. (네 번째 바이트를 보지 않는다)
+        // Bgra32 는 투명도를 봐서, 영상 쪽이 픽셀마다 255 를 채워 넣어야 했다. 그 일을 없앤다.
         private WriteableBitmap? _bitmap;
 
-        // 가장 최근에 도착한 화면. 화면 스레드가 아직 못 그렸으면 덮어쓴다.
-        // (그리는 속도보다 빨리 오면 중간 것은 건너뛴다. 줄 서서 쌓이면 화면이 점점 늦어진다)
-        private VideoFrame? _pendingFrame;
-        private readonly object _frameLock = new();
-        private bool _renderQueued;
+        // ── 받은 화면을 들고 있는 곳 ──
+        //
+        // 상대 화면 전체를 이 배열 하나에 계속 고쳐 쓴다. (한 줄 = 가로 × 4 바이트)
+        // 예전에는 화면이 올 때마다 8MB 배열에 통째로 복사하고, 그리는 동안 오면 새 8MB 를 만들었다.
+        // 큰 배열을 자꾸 만들면 메모리 정리(GC)가 무겁게 돌아 화면·입력이 잠깐씩 끊긴다.
+        //
+        // 영상 쪽이 바뀐 곳(DirtyRects)을 알려주면 그 부분만 복사하고 그 부분만 다시 그린다.
+        // 안 알려주면 전체를 복사하고 전체를 그린다. (ScreenShare.cs 약속)
+        private byte[]? _screen;
+        private int _screenWidth;
+        private int _screenHeight;
 
-        // 다 그린 화면의 배열을 버리지 않고 다음 복사에 다시 쓴다.
-        // 1920×1080 한 장이 8MB 라, 1초에 수십 장씩 새로 만들면 메모리 정리(GC)가 자주 돌아 화면이 끊긴다.
-        private byte[]? _spareBuffer;
+        // 아직 창에 안 그린 바뀐 곳. 그리기 전에 화면이 여러 장 오면 계속 모은다. (중간 장을 건너뛰어도 빠지는 곳이 없다)
+        private readonly List<FrameRect> _dirty = new();
+        private bool _dirtyAll;
+
+        // 바뀐 곳이 이보다 많으면 하나하나 그리지 않고 전체를 그린다. (그쪽이 더 빠르다)
+        private const int MaxDirtyRects = 512;
+
+        // 위 것들을 지키는 자물쇠. (화면은 네트워크 스레드에서 오고, 그리기는 화면 스레드에서 한다)
+        private readonly object _frameLock = new();
+
+        // 그리기를 이미 예약했는가. (예약은 한 번만. 그릴 때 그때까지 모인 걸 다 그린다)
+        private bool _renderQueued;
 
         // 지금 누르고 있는 마우스 버튼 (창을 떠날 때 떼 주려고)
         private readonly HashSet<int> _heldButtons = new();
@@ -202,79 +221,176 @@ namespace MultiPcKvm.Wpf
         // 영상 쪽에서 화면 한 장이 왔다. (어느 스레드에서든 온다)
         //
         // 약속(ScreenShare.cs): 이 함수가 돌아오면 영상 쪽은 같은 배열을 다시 쓸 수 있다.
-        // 그래서 여기서 바로 복사해 둔다.
+        // 그래서 여기서 바로 내 배열(_screen)에 복사해 둔다. 바뀐 곳만.
         private void OnFrameReceived(VideoFrame frame)
         {
-            if (_closed || frame.Width <= 0 || frame.Height <= 0 ||
-                frame.Pixels.Length < frame.Stride * frame.Height)
+            int width = frame.Width;
+            int height = frame.Height;
+
+            if (width <= 0 || height <= 0 || frame.Stride < width * 4 ||
+                frame.Pixels.Length < (long)frame.Stride * height)
             {
                 return;
             }
-
-            int length = frame.Stride * frame.Height;
-
-            // 다시 쓸 배열이 있으면 꺼내 쓴다. 크기가 다르면 새로 만든다.
-            byte[] buffer;
-
-            lock (_frameLock)
-            {
-                buffer = _spareBuffer != null && _spareBuffer.Length == length
-                    ? _spareBuffer
-                    : new byte[length];
-                _spareBuffer = null;
-            }
-
-            Buffer.BlockCopy(frame.Pixels, 0, buffer, 0, length);
-
-            var copy = new VideoFrame(frame.Width, frame.Height, frame.Stride, buffer);
 
             bool queue;
 
             lock (_frameLock)
             {
-                // 아직 못 그린 화면이 있으면 버리고 그 배열은 다음에 다시 쓴다.
-                if (_pendingFrame != null)
-                    _spareBuffer = _pendingFrame.Pixels;
+                if (_closed)
+                    return;
 
-                _pendingFrame = copy;
+                if (_screen == null || _screenWidth != width || _screenHeight != height)
+                {
+                    // 처음이거나 해상도가 바뀌었다. 새로 만들고 전체를 복사한다.
+                    _screen = new byte[width * height * 4];
+                    _screenWidth = width;
+                    _screenHeight = height;
+
+                    CopyFromFrame(frame, 0, 0, width, height);
+                    MarkAllDirty();
+                }
+                else if (frame.DirtyRects == null)
+                {
+                    // 바뀐 곳을 안 알려줬다 → 전체가 바뀐 것으로 본다.
+                    CopyFromFrame(frame, 0, 0, width, height);
+                    MarkAllDirty();
+                }
+                else
+                {
+                    foreach (FrameRect r in frame.DirtyRects)
+                    {
+                        // 화면 밖으로 나간 부분은 잘라낸다. (잘못된 값이 와도 배열 밖을 건드리지 않게)
+                        int x = Math.Max(0, r.X);
+                        int y = Math.Max(0, r.Y);
+                        int right = Math.Min(width, r.X + r.Width);
+                        int bottom = Math.Min(height, r.Y + r.Height);
+
+                        if (right <= x || bottom <= y)
+                            continue;
+
+                        CopyFromFrame(frame, x, y, right - x, bottom - y);
+
+                        if (_dirtyAll)
+                            continue;
+
+                        if (_dirty.Count >= MaxDirtyRects)
+                            MarkAllDirty();
+                        else
+                            _dirty.Add(new FrameRect(x, y, right - x, bottom - y));
+                    }
+                }
+
                 queue = !_renderQueued;
                 _renderQueued = true;
             }
 
-            // 이미 그리기가 예약돼 있으면 또 예약하지 않는다. (그때 최신 것을 그린다)
+            // 이미 그리기가 예약돼 있으면 또 예약하지 않는다. (그때 모인 걸 다 그린다)
             if (queue)
                 Dispatcher.BeginInvoke(RenderPending);
         }
 
-        // 화면 스레드에서: 가장 최근 화면을 그린다.
+        private void MarkAllDirty()
+        {
+            _dirtyAll = true;
+            _dirty.Clear();
+        }
+
+        // 받은 화면의 (x, y, w, h) 부분을 내 배열로 복사한다. (_frameLock 안에서 부른다)
+        private void CopyFromFrame(VideoFrame frame, int x, int y, int w, int h)
+        {
+            byte[] screen = _screen!;
+            int dstStride = _screenWidth * 4;
+            int rowBytes = w * 4;
+
+            // 전체 줄을 통째로 복사할 수 있으면 한 번에 한다.
+            if (x == 0 && w == _screenWidth && frame.Stride == dstStride)
+            {
+                Buffer.BlockCopy(frame.Pixels, y * dstStride, screen, y * dstStride, h * dstStride);
+                return;
+            }
+
+            for (int row = 0; row < h; row++)
+            {
+                Buffer.BlockCopy(
+                    frame.Pixels, (y + row) * frame.Stride + x * 4,
+                    screen, (y + row) * dstStride + x * 4,
+                    rowBytes);
+            }
+        }
+
+        // 화면 스레드에서: 모인 바뀐 곳을 창에 그린다.
         private void RenderPending()
         {
-            VideoFrame? frame;
-
             lock (_frameLock)
             {
-                frame = _pendingFrame;
-                _pendingFrame = null;
                 _renderQueued = false;
+
+                if (_closed || _screen == null)
+                    return;
+
+                int width = _screenWidth;
+                int height = _screenHeight;
+                int stride = width * 4;
+
+                // 크기가 바뀌었으면(처음 포함) 판을 새로 만들고 전체를 그린다.
+                if (_bitmap == null || _bitmap.PixelWidth != width || _bitmap.PixelHeight != height)
+                {
+                    _bitmap = new WriteableBitmap(width, height, 96, 96, PixelFormats.Bgr32, null);
+                    ScreenImage.Source = _bitmap;
+                    MarkAllDirty();
+                }
+
+                if (!_dirtyAll && _dirty.Count == 0)
+                    return;
+
+                // 판의 메모리에 직접 복사하고, 바뀐 곳만 "다시 그려라" 고 표시한다.
+                // (WPF 는 표시한 곳만 그래픽 카드로 다시 올린다)
+                _bitmap.Lock();
+
+                try
+                {
+                    IntPtr back = _bitmap.BackBuffer;
+                    int backStride = _bitmap.BackBufferStride;
+
+                    if (_dirtyAll)
+                    {
+                        if (backStride == stride)
+                        {
+                            Marshal.Copy(_screen, 0, back, stride * height);
+                        }
+                        else
+                        {
+                            for (int row = 0; row < height; row++)
+                                Marshal.Copy(_screen, row * stride, back + row * backStride, stride);
+                        }
+
+                        _bitmap.AddDirtyRect(new Int32Rect(0, 0, width, height));
+                    }
+                    else
+                    {
+                        foreach (FrameRect r in _dirty)
+                        {
+                            int rowBytes = r.Width * 4;
+
+                            for (int row = 0; row < r.Height; row++)
+                            {
+                                int y = r.Y + row;
+                                Marshal.Copy(_screen, y * stride + r.X * 4, back + y * backStride + r.X * 4, rowBytes);
+                            }
+
+                            _bitmap.AddDirtyRect(new Int32Rect(r.X, r.Y, r.Width, r.Height));
+                        }
+                    }
+                }
+                finally
+                {
+                    _bitmap.Unlock();
+                }
+
+                _dirty.Clear();
+                _dirtyAll = false;
             }
-
-            if (frame == null || _closed)
-                return;
-
-            // 크기가 바뀌었으면(처음 포함) 판을 새로 만든다.
-            if (_bitmap == null || _bitmap.PixelWidth != frame.Width || _bitmap.PixelHeight != frame.Height)
-            {
-                _bitmap = new WriteableBitmap(frame.Width, frame.Height, 96, 96, PixelFormats.Bgra32, null);
-                ScreenImage.Source = _bitmap;
-            }
-
-            _bitmap.WritePixels(
-                new Int32Rect(0, 0, frame.Width, frame.Height),
-                frame.Pixels, frame.Stride, 0);
-
-            // 다 그렸으니 배열은 다음 복사에 다시 쓴다.
-            lock (_frameLock)
-                _spareBuffer ??= frame.Pixels;
 
             StatusText.Visibility = Visibility.Collapsed;
         }

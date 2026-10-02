@@ -31,15 +31,32 @@ namespace MultiPcKvm.Wpf
         //  이미 허용돼 있으면 버튼을 잠근다. (눌러도 할 일이 없으므로)
         //  확인하지 못했을 때(Unknown)도 잠근다. 원인을 모르는데 규칙을 건드리지 않는다.
 
-        // 확인이 겹쳐 돌지 않게 한다. (1분 주기 확인과 버튼 뒤 확인이 동시에 도는 경우)
+        // 확인이 겹쳐 돌지 않게 한다. (주기 확인과 버튼 뒤 확인이 동시에 도는 경우)
         private bool _firewallChecking;
 
         // [방화벽 허용] 을 눌러서 설정하는 중인가. 이 동안에는 버튼을 다시 열지 않는다.
         private bool _firewallFixing;
 
+        // 마지막으로 기록한 확인 결과. 같으면 다시 기록하지 않는다.
+        private string? _lastFirewallDetail;
+
+        // 네트워크가 바뀐 시각 (Environment.TickCount64). 0 이면 바뀐 적 없음. Tick 이 보고 방화벽을 다시 확인한다.
+        private long _networkChangedAt;
+
+        // 네트워크가 바뀌면 알려 달라고 Windows 에 부탁한다. (StartServices 에서 한 번)
+        // 알림은 다른 스레드에서 오므로 시각만 적어 두고, 확인은 Tick(화면 스레드)이 한다.
+        private void WatchNetworkChanges()
+        {
+            System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += (s, e) =>
+                Interlocked.Exchange(ref _networkChangedAt, Environment.TickCount64);
+
+            System.Net.NetworkInformation.NetworkChange.NetworkAvailabilityChanged += (s, e) =>
+                Interlocked.Exchange(ref _networkChangedAt, Environment.TickCount64);
+        }
+
         private async Task CheckFirewallAsync()
         {
-            // 설정하는 중에는 1분 확인을 건너뛴다. (설정이 끝나면 버튼 쪽에서 다시 확인한다)
+            // 설정하는 중에는 주기 확인을 건너뛴다. (설정이 끝나면 버튼 쪽에서 다시 확인한다)
             if (_firewallChecking || _firewallFixing)
                 return;
 
@@ -53,7 +70,12 @@ namespace MultiPcKvm.Wpf
                 // (화면 스레드에서 하면 그동안 창이 멈춘다)
                 FirewallStatus status = await Task.Run(() => FirewallHelper.Check(out detail));
 
-                DiagLog.Write("방화벽 확인 | " + detail);
+                // 결과가 바뀌었을 때만 기록한다.
+                if (detail != _lastFirewallDetail)
+                {
+                    DiagLog.Write("방화벽 확인 | " + detail);
+                    _lastFirewallDetail = detail;
+                }
 
                 // 확인하는 사이에 [방화벽 허용] 을 눌렀으면, 설정 중 문구를 덮어쓰지 않는다.
                 if (_firewallFixing)
@@ -100,7 +122,7 @@ namespace MultiPcKvm.Wpf
             _firewallFixing = false;
 
             // 실제로 열렸는지는 다시 읽어서 확인한다. (여기서 버튼 상태도 다시 정해진다)
-            // 1분 확인이 막 돌고 있으면 건너뛰어지므로, 끝날 때까지 기다렸다가 확인한다.
+            // 주기 확인이 막 돌고 있으면 건너뛰어지므로, 끝날 때까지 기다렸다가 확인한다.
             while (_firewallChecking)
                 await Task.Delay(100);
 

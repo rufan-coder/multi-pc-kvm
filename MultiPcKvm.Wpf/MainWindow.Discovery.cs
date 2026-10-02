@@ -25,6 +25,10 @@ namespace MultiPcKvm.Wpf
     // ─────────────────────────────────────────────────────────────
     public partial class MainWindow
     {
+        // 이미 기록한 (기기, 대답한 주소, 쓰는 주소) 조합. 같은 대답을 매번 기록하지 않으려고.
+        // 기기 수 × 주소 수만큼만 쌓이므로 크기 걱정은 없다.
+        private readonly HashSet<string> _replyLogKeys = new HashSet<string>();
+
         private void OnDeviceFound(DiscoveredPc pc)
         {
             // 이미 목록에 있으면 정보만 갱신한다.
@@ -77,10 +81,19 @@ namespace MultiPcKvm.Wpf
                 if (ip == pc.IpAddress)
                     found.IpLastSeen = DateTime.Now;
 
-                DiagLog.Write($"대답 받음 | {pc.ComputerName} {pc.IpAddress} {pc.DeviceId}" +
-                              (wasOffline ? " | 오프라인 → 온라인" : "") +
-                              (oldIp != ip ? $" | IP 바뀜 {oldIp} → {ip}" : "") +
-                              (ip != pc.IpAddress ? $" | 지금 주소 {ip} 유지" : ""));
+                // 기록은 뭔가 달라졌을 때만 남긴다.
+                //   · 꺼져 있다가 켜짐 · 쓰는 주소가 바뀜 · 처음 보는 (대답한 주소, 쓰는 주소) 조합
+                // 대답은 기기마다 3초에 몇 번씩 와서, 매번 적으면 하루에 수 MB 가 쌓이고
+                // 정작 중요한 줄을 찾기 어렵다. (꺼짐은 Tick 의 "오프라인 처리" 줄로 남는다)
+                bool firstCombo = _replyLogKeys.Add($"{pc.DeviceId}|{pc.IpAddress}|{ip}");
+
+                if (wasOffline || oldIp != ip || firstCombo)
+                {
+                    DiagLog.Write($"대답 받음 | {pc.ComputerName} {pc.IpAddress} {pc.DeviceId}" +
+                                  (wasOffline ? " | 오프라인 → 온라인" : "") +
+                                  (oldIp != ip ? $" | IP 바뀜 {oldIp} → {ip}" : "") +
+                                  (ip != pc.IpAddress ? $" | 지금 주소 {ip} 유지" : ""));
+                }
 
                 // ★ 상대 IP 가 바뀌었는데, 연결 준비(대기 상태)가 옛 IP 로 되어 있으면 새로 만든다.
                 //
@@ -182,7 +195,8 @@ namespace MultiPcKvm.Wpf
         //   1 = 무선 (와이파이)
         //   0 = 가상 어댑터(VPN, Hyper-V, VMware 등) 또는 알 수 없음
         //
-        // 주소가 바뀔 때만 불리므로(3초마다 전부가 아니라) 어댑터를 매번 읽어도 부담이 없다.
+        // 상대가 두 주소로 대답하면(랜선+와이파이) 대답마다 불린다. 3초에 몇 번씩이다.
+        // 그때마다 어댑터 목록을 새로 읽으면 화면 스레드에서 시간이 걸려서, 읽은 결과를 기억해 둔다. (AdapterRanks)
         private static int PathRank(string ip)
         {
             if (!System.Net.IPAddress.TryParse(ip, out System.Net.IPAddress? peer) ||
@@ -193,37 +207,83 @@ namespace MultiPcKvm.Wpf
 
             uint p = ToUInt32(peer);
 
-            try
+            // 상대 주소가 어느 어댑터의 망 안에 있으면 그 어댑터로 가는 경로다. (먼저 맞는 것)
+            foreach (var (network, mask, rank) in AdapterRanks.Get())
             {
-                foreach (var nic in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
-                {
-                    if (nic.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up)
-                        continue;
-
-                    foreach (var ua in nic.GetIPProperties().UnicastAddresses)
-                    {
-                        if (ua.Address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
-                            continue;
-
-                        int prefix = ua.PrefixLength;
-
-                        if (prefix < 1 || prefix > 32)
-                            continue;
-
-                        uint mask = uint.MaxValue << (32 - prefix);
-
-                        // 상대 주소가 이 어댑터의 망 안에 있으면 이 어댑터로 가는 경로다.
-                        if ((ToUInt32(ua.Address) & mask) == (p & mask))
-                            return RankOf(nic);
-                    }
-                }
-            }
-            catch
-            {
-                // 어댑터 정보를 못 읽으면 판단하지 않는다.
+                if ((p & mask) == network)
+                    return rank;
             }
 
             return 0;
+        }
+
+        // 내 PC 어댑터들의 (망 주소, 망 크기, 경로 등급) 목록을 기억해 둔다.
+        //
+        // 네트워크가 바뀌면(랜선 꽂기·뽑기, 와이파이 바꾸기, 주소 바뀜) Windows 가 알려준다.
+        // 그때 기억을 지우고, 다음에 필요할 때 다시 읽는다.
+        private static class AdapterRanks
+        {
+            private static (uint Network, uint Mask, int Rank)[]? _cache;
+
+            static AdapterRanks()
+            {
+                System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += (s, e) => _cache = null;
+                System.Net.NetworkInformation.NetworkChange.NetworkAvailabilityChanged += (s, e) => _cache = null;
+            }
+
+            public static (uint Network, uint Mask, int Rank)[] Get()
+            {
+                var cached = _cache;
+
+                if (cached != null)
+                    return cached;
+
+                cached = Read();
+
+                // 못 읽었으면 기억하지 않는다. 다음에 다시 읽어 본다. (그동안은 빈 목록 → 등급 0)
+                if (cached == null)
+                    return Array.Empty<(uint, uint, int)>();
+
+                _cache = cached;
+                return cached;
+            }
+
+            private static (uint Network, uint Mask, int Rank)[]? Read()
+            {
+                var list = new List<(uint, uint, int)>();
+
+                try
+                {
+                    foreach (var nic in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+                    {
+                        if (nic.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up)
+                            continue;
+
+                        int rank = RankOf(nic);
+
+                        foreach (var ua in nic.GetIPProperties().UnicastAddresses)
+                        {
+                            if (ua.Address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+                                continue;
+
+                            int prefix = ua.PrefixLength;
+
+                            if (prefix < 1 || prefix > 32)
+                                continue;
+
+                            uint mask = uint.MaxValue << (32 - prefix);
+                            list.Add((ToUInt32(ua.Address) & mask, mask, rank));
+                        }
+                    }
+                }
+                catch
+                {
+                    // 어댑터 정보를 못 읽으면 판단하지 않는다.
+                    return null;
+                }
+
+                return list.ToArray();
+            }
         }
 
         private static int RankOf(System.Net.NetworkInformation.NetworkInterface nic)

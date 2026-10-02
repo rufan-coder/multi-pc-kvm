@@ -1,7 +1,9 @@
+using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;    // Path, File, FileInfo (진단 기록 파일). WPF 프로젝트는 System.IO 를 자동으로 넣어주지 않는다
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows;
 using System.Windows.Threading;
 using MultiPcKvm.App;
@@ -27,35 +29,41 @@ namespace MultiPcKvm.Wpf
     //  위치: 실행 파일 옆 (bin\Debug\net10.0-windows\kvm-log.txt)
     //    bin 폴더는 git 에 안 올라가므로 저장소를 더럽히지 않는다.
     //
-    //  크기: 1MB 가 넘으면 켤 때 kvm-log.old.txt 로 옮기고 새로 시작한다.
+    //  크기: 1MB 가 넘으면 kvm-log.old.txt 로 옮기고 새로 시작한다.
+    //        (켤 때만이 아니라 쓰는 도중에도 확인한다. 트레이에 며칠 켜 두어도 끝없이 커지지 않게)
     //
-    //  여러 스레드(화면, 네트워크)에서 동시에 불리므로 lock 으로 한 줄씩 쓴다.
+    //  ─── 쓰는 방식 ───
+    //    Write 는 줄을 통에 넣기만 하고 바로 돌아온다. 파일에 쓰는 건 전용 스레드 하나가 한다.
+    //    예전에는 부르는 자리에서 매번 파일을 열고 쓰고 닫았다. (File.AppendAllText)
+    //    화면 스레드·네트워크 스레드가 디스크를 기다리느라 잠깐씩 멈췄다.
+    //
+    //    전용 스레드는 파일을 한 번 열어 두고 계속 쓴다.
+    //    통이 비면 바로 디스크에 내려 쓴다(Flush). 그래서 프로그램이 갑자기 죽어도 거의 다 남는다.
+    //    쓰는 동안에도 메모장으로 열어 볼 수 있게 공유 모드로 연다.
+    //
     //  기록 실패는 무시한다. 기록 때문에 프로그램이 멈추면 안 된다.
+    //  통이 가득 차면(1만 줄, 디스크가 멈춘 경우 등) 새 줄은 버린다. 부르는 쪽을 기다리게 하지 않는다.
     // ─────────────────────────────────────────────────────────────
     internal static class DiagLog
     {
         public static readonly string FilePath =
             Path.Combine(AppContext.BaseDirectory, "kvm-log.txt");
 
-        private static readonly object _lock = new object();
+        private static readonly string OldPath =
+            Path.Combine(AppContext.BaseDirectory, "kvm-log.old.txt");
+
+        private const long MaxBytes = 1_000_000;
+
+        // 쓸 줄을 모아 두는 통
+        private static readonly BlockingCollection<string> _queue =
+            new BlockingCollection<string>(new ConcurrentQueue<string>(), boundedCapacity: 10_000);
+
+        private static Thread? _writer;
+        private static readonly object _startLock = new object();
 
         public static void Start()
         {
-            try
-            {
-                lock (_lock)
-                {
-                    if (File.Exists(FilePath) && new FileInfo(FilePath).Length > 1_000_000)
-                    {
-                        string old = Path.Combine(AppContext.BaseDirectory, "kvm-log.old.txt");
-                        File.Copy(FilePath, old, overwrite: true);
-                        File.Delete(FilePath);
-                    }
-                }
-            }
-            catch
-            {
-            }
+            EnsureWriter();
 
             Write("");
             Write("════════ 프로그램 시작 ════════");
@@ -86,10 +94,146 @@ namespace MultiPcKvm.Wpf
         {
             try
             {
-                lock (_lock)
+                EnsureWriter();
+
+                // 시각은 부른 순간의 것을 적는다. (파일에 쓰는 건 조금 뒤라도)
+                _queue.TryAdd($"{DateTime.Now:HH:mm:ss.fff}  {text}");
+            }
+            catch
+            {
+                // 끝내는 중이라 통이 닫혔으면 버린다.
+            }
+        }
+
+        // 남은 줄을 다 쓰고 끝낸다. (프로그램 끝낼 때 부른다. 최대 1초 기다림)
+        public static void Stop()
+        {
+            try
+            {
+                _queue.CompleteAdding();
+                _writer?.Join(1000);
+            }
+            catch
+            {
+            }
+        }
+
+        // 전용 스레드를 한 번만 띄운다.
+        private static void EnsureWriter()
+        {
+            if (_writer != null)
+                return;
+
+            lock (_startLock)
+            {
+                if (_writer != null)
+                    return;
+
+                var thread = new Thread(WriterMain)
                 {
-                    File.AppendAllText(FilePath,
-                        $"{DateTime.Now:HH:mm:ss.fff}  {text}{Environment.NewLine}");
+                    IsBackground = true,    // 이 스레드 때문에 프로그램이 안 꺼지는 일이 없게
+                    Name = "DiagLog",
+                    Priority = ThreadPriority.BelowNormal,
+                };
+
+                thread.Start();
+                _writer = thread;
+            }
+        }
+
+        private static void WriterMain()
+        {
+            StreamWriter? file = null;
+
+            // 파일을 못 열면(권한 없음 등) 잠시 쉬었다가 다시 해 본다. 줄마다 열기를 시도하면 낭비라서.
+            DateTime retryAt = DateTime.MinValue;
+
+            try
+            {
+                foreach (string line in _queue.GetConsumingEnumerable())
+                {
+                    try
+                    {
+                        if (file == null)
+                        {
+                            if (DateTime.Now < retryAt)
+                                continue;
+
+                            file = Open();
+
+                            if (file == null)
+                            {
+                                retryAt = DateTime.Now.AddSeconds(5);
+                                continue;
+                            }
+                        }
+
+                        file.WriteLine(line);
+
+                        // 더 쓸 줄이 없으면 디스크로 내려 쓴다.
+                        if (_queue.Count == 0)
+                            file.Flush();
+
+                        // 너무 커졌으면 옮기고 새로 시작한다.
+                        if (file.BaseStream.Length > MaxBytes)
+                        {
+                            file.Flush();
+                            file.Dispose();
+                            file = null;
+                            RotateIfLarge();
+                        }
+                    }
+                    catch
+                    {
+                        // 쓰다가 실패하면 파일을 닫고 다음 줄에서 다시 연다.
+                        try { file?.Dispose(); } catch { }
+                        file = null;
+                    }
+                }
+            }
+            finally
+            {
+                try
+                {
+                    file?.Flush();
+                    file?.Dispose();
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        // 기록 파일을 이어 쓰기로 연다. 이미 1MB 가 넘었으면 옮기고 새로 연다.
+        private static StreamWriter? Open()
+        {
+            try
+            {
+                RotateIfLarge();
+
+                var stream = new FileStream(
+                    FilePath,
+                    FileMode.Append,
+                    FileAccess.Write,
+                    FileShare.ReadWrite | FileShare.Delete);   // 쓰는 중에도 다른 프로그램이 열어 볼 수 있게
+
+                // 예전(File.AppendAllText)과 같은 UTF-8 (BOM 없음)
+                return new StreamWriter(stream, new UTF8Encoding(false));
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static void RotateIfLarge()
+        {
+            try
+            {
+                if (File.Exists(FilePath) && new FileInfo(FilePath).Length > MaxBytes)
+                {
+                    File.Copy(FilePath, OldPath, overwrite: true);
+                    File.Delete(FilePath);
                 }
             }
             catch

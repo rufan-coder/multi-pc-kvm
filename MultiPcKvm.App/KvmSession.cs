@@ -67,8 +67,15 @@ namespace MultiPcKvm.App
         // 덤으로 순서도 보장된다. 통에서 하나씩 꺼내 보내므로
         // 넣은 순서 그대로 나간다.
         // 클릭·키처럼 하나도 잃으면 안 되는 메시지는 여기에 줄을 세운다.
-        private readonly BlockingCollection<InputMessage> _outbox =
-            new BlockingCollection<InputMessage>();
+        private readonly BlockingCollection<Outgoing> _outbox =
+            new BlockingCollection<Outgoing>();
+
+        // 줄에 선 메시지 하나.
+        //   ViaTcp = true : 종류와 상관없이 TCP 로 보낸다. (클릭 직전의 "커서 위치", 아래 설명)
+        private readonly record struct Outgoing(InputMessage Message, bool ViaTcp);
+
+        // 줄에 넣었지만 아직 다 보내지 못한 개수. (끝낼 때 "떼주세요" 가 나갈 때까지 기다리는 데 쓴다)
+        private int _pendingReliable;
 
         // ── 마우스 이동은 줄 세우지 않고 "최신 것 하나" 만 들고 있는다 ──
         //
@@ -84,6 +91,20 @@ namespace MultiPcKvm.App
         private InputMessage _latestMove;
         private bool _hasLatestMove;
         private readonly object _moveLock = new object();
+
+        // 가장 최근에 받은 이동. (이미 보냈든 아니든)
+        //
+        // ── 클릭이 엉뚱한 자리에 찍히는 것 막기 ──
+        //   이동은 빠른 길(UDP), 클릭·휠은 확실한 길(TCP)로 따로 간다.
+        //   두 길은 도착 순서가 보장되지 않는다. 받는 쪽도 두 길을 따로 처리한다.
+        //   그래서 마우스를 빨리 옮기고 바로 누르면, 클릭이 이동보다 먼저 도착해서
+        //   옮기기 전 자리에 찍힐 수 있다.
+        //
+        //   막는 방법: 클릭·휠을 보낼 때 바로 앞에 "지금 커서 위치" 를 같은 TCP 줄로 한 번 더 보낸다.
+        //   같은 줄 안에서는 순서가 보장되므로, 상대는 반드시 그 자리로 옮긴 뒤에 누른다.
+        //   클릭 하나에 작은 메시지 하나가 더 붙을 뿐이라 부담은 없다.
+        private InputMessage _lastMoveSeen;
+        private bool _hasLastMoveSeen;
 
         // 보낼 게 생겼다고 알리는 신호
         private readonly ManualResetEventSlim _wake =
@@ -177,8 +198,15 @@ namespace MultiPcKvm.App
             // 내 PC 에 눌린 채 남은 것도 정리한다.
             _sender.ReleaseAll();
 
-            // 방금 넣은 "떼주세요" 메시지가 실제로 나갈 시간을 잠깐 준다.
-            Thread.Sleep(150);
+            // 방금 넣은 "떼주세요" 메시지가 실제로 나갈 때까지 기다린다. (최대 0.15초)
+            //
+            // 예전에는 무조건 0.15초를 잤다. 그동안 화면이 멈춰서 [연결 끊기] 가 굼떴다.
+            // 보통 몇 밀리초면 다 나가므로, 다 나가면 바로 넘어간다.
+            // 줄이 끊긴 상태라 안 나가면 예전처럼 0.15초에서 포기한다.
+            var drain = System.Diagnostics.Stopwatch.StartNew();
+
+            while (Volatile.Read(ref _pendingReliable) > 0 && drain.ElapsedMilliseconds < 150)
+                Thread.Sleep(1);
 
             _cts?.Cancel();
 
@@ -229,6 +257,9 @@ namespace MultiPcKvm.App
 
                         _latestMove = message;
                         _hasLatestMove = true;
+
+                        _lastMoveSeen = message;
+                        _hasLastMoveSeen = true;
                     }
                 }
                 else
@@ -236,9 +267,31 @@ namespace MultiPcKvm.App
                     // 상대 PC 에 뭘 눌러놨는지 기억해둔다.
                     TrackRemotePressed(message);
 
+                    // 클릭·휠이면 바로 앞에 지금 커서 위치를 TCP 로 먼저 보낸다. (위 _lastMoveSeen 설명)
+                    if (message.Type == MessageType.MouseButton ||
+                        message.Type == MessageType.MouseWheel)
+                    {
+                        InputMessage position = default;
+                        bool hasPosition = false;
+
+                        lock (_moveLock)
+                        {
+                            if (_hasLastMoveSeen)
+                            {
+                                position = _lastMoveSeen;
+                                hasPosition = true;
+
+                                // 이 위치는 지금 TCP 로 보내므로, 아직 안 보낸 같은 이동은 따로 보낼 필요가 없다.
+                                _hasLatestMove = false;
+                            }
+                        }
+
+                        if (hasPosition)
+                            AddReliable(new Outgoing(position, ViaTcp: true));
+                    }
+
                     // 클릭·키는 줄을 세운다. 하나도 버리면 안 된다.
-                    if (!_outbox.IsAddingCompleted)
-                        _outbox.Add(message);
+                    AddReliable(new Outgoing(message, ViaTcp: false));
                 }
 
                 _wake.Set();
@@ -265,9 +318,10 @@ namespace MultiPcKvm.App
                     // 이동보다 먼저 보내는 이유:
                     //   "버튼 누름" 이 늦어지면 클릭이 씹힌 것처럼 느껴진다.
                     //   이동은 조금 늦어도 티가 덜 난다.
-                    while (_outbox.TryTake(out InputMessage reliable))
+                    while (_outbox.TryTake(out Outgoing reliable))
                     {
-                        await SendOneAsync(reliable);
+                        await SendOneAsync(reliable.Message, reliable.ViaTcp);
+                        Interlocked.Decrement(ref _pendingReliable);
                     }
 
                     // ── 2) 마우스 이동은 최신 것 하나만 ──
@@ -389,11 +443,8 @@ namespace MultiPcKvm.App
         {
             try
             {
-                if (!_outbox.IsAddingCompleted)
-                {
-                    _outbox.Add(message);
-                    _wake.Set();
-                }
+                AddReliable(new Outgoing(message, ViaTcp: false));
+                _wake.Set();
             }
             catch (InvalidOperationException)
             {
@@ -401,11 +452,36 @@ namespace MultiPcKvm.App
         }
 
 
-        private async Task SendOneAsync(InputMessage message)
+        // 줄에 넣는다. (보낼 때까지 남은 개수도 센다)
+        // 줄이 닫혔으면(끝내는 중) InvalidOperationException 이 날 수 있다. 부르는 쪽이 받는다.
+        private void AddReliable(Outgoing item)
+        {
+            if (_outbox.IsAddingCompleted)
+                return;
+
+            Interlocked.Increment(ref _pendingReliable);
+
+            try
+            {
+                _outbox.Add(item);
+            }
+            catch
+            {
+                Interlocked.Decrement(ref _pendingReliable);
+                throw;
+            }
+        }
+
+        // viaTcp: true 면 종류와 상관없이 TCP 로 보낸다. (클릭 직전 커서 위치)
+        //         false 면 PeerConnection 이 종류를 보고 고른다. (이동은 UDP, 나머지는 TCP)
+        private async Task SendOneAsync(InputMessage message, bool viaTcp = false)
         {
             try
             {
-                await _peer.SendAsync(message);
+                if (viaTcp)
+                    await _peer.Tcp.SendAsync(message);
+                else
+                    await _peer.SendAsync(message);
             }
             catch (Exception ex)
             {
