@@ -18,6 +18,7 @@ namespace MultiPcKvm.Network.Discovery
     //      → 랜선 직결(169.254.x.x)처럼 와이파이와 동시에 켜진 망 대응
     //   3) 같은 망 IP 전부에 직접 전송 (Unicast Sweep)
     //      → 학교/회사 와이파이처럼 공유기가 Broadcast 를 막는 환경 대응
+    //      → ARP 가 많이 생기므로 켠 직후·네트워크 변경 직후 30초만 매번, 그 뒤로는 45초마다
     //
     // 소켓 구성:
     //   - 수신용 소켓 1개 : (0.0.0.0, 45001)
@@ -73,6 +74,26 @@ namespace MultiPcKvm.Network.Discovery
         // 검색 요청 전송이 직전에 실패했는지
         // (같은 오류를 3초마다 계속 알리지 않기 위해 사용)
         private bool _lastDiscoverFailed;
+
+        // ── 같은 망 IP 하나씩 보내기(직접 탐색) 간격 ──
+        //
+        // 없는 IP 로 보낼 때마다 ARP 브로드캐스트가 생겨서,
+        // 3초마다 250여 개씩 보내면 와이파이에서 지연이 튈 수 있다.
+        //
+        //   · 브로드캐스트(1, 2)        : 지금처럼 DiscoverAsync 때마다 (WPF 는 3초마다)
+        //   · 직접 탐색(3)              : 켠 직후·네트워크가 바뀐 직후 30초 동안만 매번,
+        //                                 그 뒤로는 45초에 한 번
+        private static readonly TimeSpan SweepBurstDuration = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan SweepInterval = TimeSpan.FromSeconds(45);
+
+        // 이 시각까지는 매번 직접 탐색한다.
+        private DateTime _sweepEveryTimeUntilUtc = DateTime.MinValue;
+
+        // 마지막 직접 탐색 시각
+        private DateTime _lastSweepUtc = DateTime.MinValue;
+
+        // 마지막으로 본 어댑터 목록 버전 (바뀌면 "네트워크가 바뀐 직후" 로 본다)
+        private int _seenAdapterVersion = -1;
 
         // 검색된 PC가 발견될 때 발생
         public event Action<DiscoveredPc>? PcDiscovered;
@@ -181,6 +202,10 @@ namespace MultiPcKvm.Network.Discovery
 
             _tcpPort = tcpPort;
             _cts = new CancellationTokenSource();
+
+            // 켠 직후 30초는 직접 탐색을 매번 한다.
+            _sweepEveryTimeUntilUtc = DateTime.UtcNow + SweepBurstDuration;
+            _lastSweepUtc = DateTime.MinValue;
 
             try
             {
@@ -359,6 +384,11 @@ namespace MultiPcKvm.Network.Discovery
                 socket.Close();
             }
 
+            // 어댑터가 생기거나 사라졌으면 (랜선 꽂기/뽑기, 와이파이 바꾸기)
+            // 다시 30초 동안 직접 탐색을 매번 한다.
+            if (toStart.Count > 0 || toClose.Count > 0)
+                _sweepEveryTimeUntilUtc = DateTime.UtcNow + SweepBurstDuration;
+
             foreach (AdapterSocket socket in toStart)
             {
                 Console.WriteLine(
@@ -443,8 +473,30 @@ namespace MultiPcKvm.Network.Discovery
                 return;
 
             // 랜선을 꽂거나 뽑았으면 어댑터별 소켓을 다시 맞춘다.
+            // (어댑터 목록은 LocalRoutes 가 기억해 두었다가 바뀔 때만 다시 읽는다)
             List<LocalAdapterAddress> adapters =
                 SyncAdapterSockets();
+
+            // Windows 가 네트워크가 바뀌었다고 알렸으면 다시 30초 동안 매번 직접 탐색
+            int adapterVersion = LocalRoutes.AdapterVersion;
+
+            if (adapterVersion != _seenAdapterVersion)
+            {
+                if (_seenAdapterVersion != -1)
+                    _sweepEveryTimeUntilUtc = DateTime.UtcNow + SweepBurstDuration;
+
+                _seenAdapterVersion = adapterVersion;
+            }
+
+            // 이번에 같은 망 IP 하나씩 보내기(3)를 할 차례인가
+            DateTime nowUtc = DateTime.UtcNow;
+
+            bool sweepNow =
+                nowUtc < _sweepEveryTimeUntilUtc ||
+                nowUtc - _lastSweepUtc >= SweepInterval;
+
+            if (sweepNow)
+                _lastSweepUtc = nowUtc;
 
             string message =
                 $"DISCOVER|{_deviceId}|{Environment.MachineName}|{_tcpPort}";
@@ -554,7 +606,11 @@ namespace MultiPcKvm.Network.Discovery
 
                 // -------------------------------------------------
                 // 3) 같은 망 IP 전부에 직접 전송
+                //    켠 직후·네트워크가 바뀐 직후 30초만 매번, 그 뒤로는 45초에 한 번
                 // -------------------------------------------------
+
+                if (!sweepNow)
+                    continue;
 
                 List<IPAddress> targets =
                     GetUnicastTargets(
@@ -585,7 +641,7 @@ namespace MultiPcKvm.Network.Discovery
                 $"LAN PC 검색 요청 전송 " +
                 $"(Broadcast {(broadcastError == null ? "성공" : "실패")}, " +
                 $"망별 Broadcast {subnetSent}/{subnetTotal}, " +
-                $"직접 {unicastSent}/{unicastTotal})");
+                $"직접 {(sweepNow ? $"{unicastSent}/{unicastTotal}" : "이번엔 쉼")})");
 
 
             // -----------------------------------------------------

@@ -12,6 +12,10 @@
 
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+
+    <!-- 캡처 메모리(GDI 비트맵)를 복사하지 않고 바로 비교하려고 포인터를 쓴다.
+         (GdiScreenCapture.Pixels 한 곳뿐) -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>

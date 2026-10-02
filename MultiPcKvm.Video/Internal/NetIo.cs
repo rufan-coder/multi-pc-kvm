@@ -23,7 +23,8 @@ namespace MultiPcKvm.Video.Internal
             string ip,
             int port,
             TimeSpan timeout,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            int socketBufferSize = 0)
         {
             IPAddress.TryParse(ip, out IPAddress? remote);
 
@@ -35,6 +36,13 @@ namespace MultiPcKvm.Video.Internal
                 : new TcpClient(AddressFamily.InterNetwork);
 
             client.NoDelay = true;
+
+            // 큰 데이터를 보낼 때(파일 전송) 버퍼를 키운다. 연결 전에 정해야 효과가 있다.
+            if (socketBufferSize > 0)
+            {
+                client.SendBufferSize = socketBufferSize;
+                client.ReceiveBufferSize = socketBufferSize;
+            }
 
             try
             {

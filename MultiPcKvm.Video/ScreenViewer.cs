@@ -14,6 +14,7 @@ namespace MultiPcKvm.Video
     //  Stop() 하면 줄을 끊는다. B 는 그걸 보고 보내기를 멈춘다.
     //
     //  FrameReceived 로 넘기는 배열은 계속 다시 쓴다. (약속: 이벤트 안에서 WPF 가 복사를 끝낸다)
+    //  DirtyRects 에 이번에 바뀐 칸들을 넣어 준다. (목록도 다음 장에 다시 쓴다)
     //  B 가 거절했거나, 끊겼거나, 6초 넘게 아무것도 안 오면 Stopped(이유) 를 한 번 부르고 끝낸다.
     //  Stop() 으로 직접 멈춘 경우에는 Stopped 를 부르지 않는다.
     // ─────────────────────────────────────────────────────────────
@@ -189,12 +190,15 @@ namespace MultiPcKvm.Video
 
                     try
                     {
+                        // 바뀐 칸 목록도 같이 넘긴다. (WPF 는 그 부분만 복사·다시 그림)
+                        // 첫 장이나 절반 넘게 바뀐 장은 null = 전체.
                         FrameReceived?.Invoke(
                             new VideoFrame(
                                 decoder.Width,
                                 decoder.Height,
                                 decoder.Stride,
-                                decoder.Frame));
+                                decoder.Frame,
+                                decoder.DirtyRects));
                     }
                     catch (Exception ex)
                     {

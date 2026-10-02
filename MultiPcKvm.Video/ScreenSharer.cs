@@ -34,6 +34,18 @@ namespace MultiPcKvm.Video
         /// </summary>
         public int MaxFramesPerSecond { get; set; } = 15;
 
+        /// <summary>
+        /// 화면이 가만히 있을 때 초당 확인 횟수.
+        ///
+        /// 바뀐 칸 없는 장이 IdleAfterFrames 번 이어지면 이 속도로 낮추고,
+        /// 하나라도 바뀌면 바로 MaxFramesPerSecond 로 돌아간다.
+        /// (가만히 있는 화면을 초당 15번씩 찍고 비교하는 낭비를 줄인다)
+        /// </summary>
+        public int IdleFramesPerSecond { get; set; } = 4;
+
+        // 바뀐 것 없는 장이 이만큼 이어지면 쉬는 속도로 (15장 기준 약 0.5초)
+        private const int IdleAfterFrames = 8;
+
         // 보내는 도중 CanView 를 다시 확인하는 간격
         private static readonly TimeSpan AllowedRecheckInterval = TimeSpan.FromSeconds(1);
 
@@ -282,8 +294,10 @@ namespace MultiPcKvm.Video
             using var capture = new GdiScreenCapture();
             var encoder = new TileEncoder();
 
-            byte[] pixels = Array.Empty<byte>();
             byte[] header = new byte[17];
+
+            // 바뀐 것 없는 장이 몇 번 이어졌는가
+            int unchangedFrames = 0;
             byte[] keepAlive = { VideoProtocol.TypeKeepAlive };
 
             long lastSent = Stopwatch.GetTimestamp();
@@ -306,10 +320,15 @@ namespace MultiPcKvm.Video
                 }
 
                 // 캡처 (보안 데스크톱 등으로 못 찍으면 이번 장은 건너뛴다)
-                if (capture.Capture(ref pixels))
+                if (capture.Capture())
                 {
+                    // 캡처 메모리를 복사하지 않고 바로 비교한다. (바뀐 칸만 꺼내 감)
                     EncodedFrame? encoded =
-                        encoder.Encode(ref pixels, capture.Width, capture.Height);
+                        encoder.Encode(capture.Pixels, capture.Width, capture.Height);
+
+                    unchangedFrames = encoded == null
+                        ? unchangedFrames + 1
+                        : 0;
 
                     if (encoded is EncodedFrame frame)
                     {
@@ -335,7 +354,10 @@ namespace MultiPcKvm.Video
                 }
 
                 // 초당 MaxFramesPerSecond 장을 넘지 않게 쉰다. (그만두면 바로 깬다)
-                int fps = Math.Clamp(MaxFramesPerSecond, 1, 60);
+                // 화면이 한동안 가만히 있었으면 IdleFramesPerSecond 로 낮춘다.
+                int fps = unchangedFrames >= IdleAfterFrames
+                    ? Math.Clamp(IdleFramesPerSecond, 1, 60)
+                    : Math.Clamp(MaxFramesPerSecond, 1, 60);
                 TimeSpan interval = TimeSpan.FromSeconds(1.0 / fps);
                 TimeSpan remaining = interval - Stopwatch.GetElapsedTime(frameStart);
 

@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Threading;
 
 namespace MultiPcKvm.Network.Discovery
 {
@@ -96,14 +97,96 @@ namespace MultiPcKvm.Network.Discovery
 
 
         // ---------------------------------------------------------
-        // 내 IPv4 어댑터 목록
+        // 내 IPv4 어댑터 목록 (기억해 두고 바뀔 때만 다시 읽기)
+        //
+        // 어댑터 목록 읽기(GetAllNetworkInterfaces)는 가볍지 않다.
+        // 검색은 3초마다, 연결할 때마다 이걸 찾으므로 매번 읽지 않고 기억해 둔다.
+        //
+        // 다시 읽는 때
+        //   · Windows 가 주소가 바뀌었다고 알려줄 때 (랜선 꽂기/뽑기, 와이파이 바꾸기 등)
+        //     NetworkChange.NetworkAddressChanged / NetworkAvailabilityChanged
+        //   · 혹시 알림을 놓쳐도 60초가 지나면
         // ---------------------------------------------------------
+
+        private static readonly object _adapterLock = new object();
+
+        private static List<LocalAdapterAddress>? _cachedAdapters;
+
+        private static DateTime _cachedAtUtc;
+
+        private static int _adapterVersion;
+
+        private static readonly TimeSpan AdapterCacheLifetime = TimeSpan.FromSeconds(60);
+
+        /// <summary>
+        /// 어댑터 목록이 바뀌었다고 알림이 올 때마다 1씩 커진다.
+        /// (LanDiscovery 가 "랜선을 막 꽂았다" 를 알아채는 데 쓴다)
+        /// </summary>
+        public static int AdapterVersion =>
+            Volatile.Read(ref _adapterVersion);
+
+        static LocalRoutes()
+        {
+            try
+            {
+                NetworkChange.NetworkAddressChanged += (_, _) => InvalidateAdapters();
+                NetworkChange.NetworkAvailabilityChanged += (_, _) => InvalidateAdapters();
+            }
+            catch (Exception ex)
+            {
+                // 알림을 못 받아도 60초마다 다시 읽으므로 동작은 한다.
+                Console.WriteLine($"네트워크 변경 알림 등록 실패: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// 기억해 둔 어댑터 목록을 버린다. 다음 GetAdapters 때 새로 읽는다.
+        /// </summary>
+        public static void InvalidateAdapters()
+        {
+            lock (_adapterLock)
+            {
+                _cachedAdapters = null;
+                _adapterVersion++;
+            }
+        }
 
         /// <summary>
         /// 켜져 있는(Up) IPv4 어댑터 주소 목록. Loopback · Tunnel · 127.x 제외.
         /// 169.254.x.x 는 포함한다.
+        ///
+        /// 기억해 둔 목록의 복사본을 돌려준다. (받은 쪽이 고쳐도 괜찮다)
         /// </summary>
         public static List<LocalAdapterAddress> GetAdapters()
+        {
+            lock (_adapterLock)
+            {
+                if (_cachedAdapters != null &&
+                    DateTime.UtcNow - _cachedAtUtc < AdapterCacheLifetime)
+                {
+                    return new List<LocalAdapterAddress>(_cachedAdapters);
+                }
+            }
+
+            int versionBefore = AdapterVersion;
+
+            List<LocalAdapterAddress> fresh = ReadAdapters();
+
+            lock (_adapterLock)
+            {
+                // 읽는 도중에 또 바뀌었다는 알림이 왔으면 기억하지 않는다. (다음에 다시 읽음)
+                if (_adapterVersion == versionBefore)
+                {
+                    _cachedAdapters = fresh;
+                    _cachedAtUtc = DateTime.UtcNow;
+                }
+            }
+
+            return new List<LocalAdapterAddress>(fresh);
+        }
+
+        // 실제로 Windows 에서 어댑터 목록을 읽는다.
+        private static List<LocalAdapterAddress> ReadAdapters()
         {
             List<LocalAdapterAddress> result =
                 new List<LocalAdapterAddress>();

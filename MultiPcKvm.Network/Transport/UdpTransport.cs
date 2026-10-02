@@ -654,11 +654,21 @@ namespace MultiPcKvm.Network.Transport
         // Packet 생성
         // =========================================================
 
+        // 보낼 패킷을 담는 배열. 매번 새로 만들지 않고 다시 쓴다.
+        //
+        // 마우스 이동은 초당 수백 번 보내므로, 예전처럼 메시지마다 배열을 4개씩
+        // (패킷, ToBytes, BitConverter 2번) 만들면 메모리 정리(GC)가 자주 돈다.
+        //
+        // 안전한 이유: CreatePacket 과 실제 전송이 모두 _sendLock 안에서 일어나고,
+        // 전송이 끝날 때까지(await) 잠금을 풀지 않는다. 그래서 다른 전송과 겹치지 않는다.
+        private readonly byte[] _sendPacket =
+            new byte[PacketSize];
+
         private byte[] CreatePacket(
             InputMessage message)
         {
             byte[] packet =
-                new byte[PacketSize];
+                _sendPacket;
 
             // Magic
             BinaryPrimitives.WriteUInt16LittleEndian(
@@ -674,16 +684,13 @@ namespace MultiPcKvm.Network.Transport
                 packet.AsSpan(3, 4),
                 _sendSequence);
 
-            // InputMessage
-            byte[] messageBytes =
-                message.ToBytes();
+            // InputMessage (InputMessage.ToBytes 와 같은 배치: 종류 1 + 값1 4 + 값2 4, 리틀 엔디언)
+            Span<byte> body =
+                packet.AsSpan(PacketHeaderSize, InputMessage.Size);
 
-            Buffer.BlockCopy(
-                messageBytes,
-                0,
-                packet,
-                PacketHeaderSize,
-                InputMessage.Size);
+            body[0] = (byte)message.Type;
+            BinaryPrimitives.WriteInt32LittleEndian(body.Slice(1, 4), message.Value1);
+            BinaryPrimitives.WriteInt32LittleEndian(body.Slice(5, 4), message.Value2);
 
             // 반드시 Send Lock 안에서 실행됨
             _sendSequence++;
@@ -912,15 +919,9 @@ namespace MultiPcKvm.Network.Transport
                 // InputMessage 영역 추출
                 // ---------------------------------------------------------
 
-                byte[] messageBytes =
-                    new byte[InputMessage.Size];
-
-                Buffer.BlockCopy(
-                    data,
-                    PacketHeaderSize,
-                    messageBytes,
-                    0,
-                    InputMessage.Size);
+                // (배열을 새로 만들지 않고 받은 데이터에서 바로 읽는다)
+                ReadOnlySpan<byte> messageBytes =
+                    data.AsSpan(PacketHeaderSize, InputMessage.Size);
 
 
                 // ---------------------------------------------------------
@@ -944,9 +945,12 @@ namespace MultiPcKvm.Network.Transport
                 // InputMessage 복원
                 // ---------------------------------------------------------
 
-                message =
-                    InputMessage.FromBytes(
-                        messageBytes);
+                message = new InputMessage
+                {
+                    Type = messageType,
+                    Value1 = BinaryPrimitives.ReadInt32LittleEndian(messageBytes.Slice(1, 4)),
+                    Value2 = BinaryPrimitives.ReadInt32LittleEndian(messageBytes.Slice(5, 4))
+                };
 
                 return true;
             }

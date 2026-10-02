@@ -14,6 +14,9 @@ namespace MultiPcKvm.Video.Internal
     //    WPF 프로그램이 Per-Monitor DPI 를 켜 두었으므로(app.manifest)
     //    여기서 얻는 크기는 실제 픽셀이다. (ScreenInfo 로 보내는 크기와 같다)
     //
+    //  캡처한 화면은 Pixels(캡처 메모리 그대로)로 읽는다. byte[] 로 복사하지 않는다.
+    //  (예전에는 매 장 8MB 를 복사했다. 이제 인코더가 바뀐 칸만 꺼내 간다)
+    //
     //  마우스 커서는 찍히지 않는다.
     //    보는 쪽에서는 자기 커서가 창 위에 보이므로 오히려 커서가 두 개로 보이지 않아 좋다.
     //
@@ -36,9 +39,27 @@ namespace MultiPcKvm.Video.Internal
         // 한 줄 바이트 수 (32비트라 항상 Width × 4)
         public int Stride => Width * 4;
 
-        // 화면 한 장을 buffer 에 복사한다. 크기가 바뀌었으면 buffer 를 새로 만든다.
+        /// <summary>
+        /// 반투명 창(일부 툴팁·프로그램)까지 찍는 CAPTUREBLT 를 쓸지.
+        ///
+        /// 기본은 끔. CAPTUREBLT 는 느리고 마우스 커서가 깜빡이는 것으로 알려져 있다.
+        /// Windows 8 이후는 화면 합성(DWM) 덕분에 없어도 대부분 그대로 찍힌다.
+        /// 빠지는 창이 보이면 켠다.
+        /// </summary>
+        public bool IncludeLayeredWindows { get; set; }
+
+        /// <summary>
+        /// 마지막으로 캡처한 화면 (BGRA, 위에서 아래로, 줄 길이 = Stride).
+        /// 다음 Capture 를 부르기 전까지만 유효하다. 같은 스레드에서만 읽는다.
+        /// </summary>
+        public unsafe ReadOnlySpan<byte> Pixels =>
+            _bits == IntPtr.Zero
+                ? ReadOnlySpan<byte>.Empty
+                : new ReadOnlySpan<byte>((void*)_bits, Stride * Height);
+
+        // 화면 한 장을 찍는다. 결과는 Pixels 로 읽는다.
         // 캡처할 수 없으면(보안 데스크톱 등) false.
-        public bool Capture(ref byte[] buffer)
+        public bool Capture()
         {
             int width = GetSystemMetrics(SM_CXSCREEN);
             int height = GetSystemMetrics(SM_CYSCREEN);
@@ -55,18 +76,15 @@ namespace MultiPcKvm.Video.Internal
                     return false;
             }
 
-            if (!BitBlt(_memoryDc, 0, 0, Width, Height, _screenDc, 0, 0, SRCCOPY | CAPTUREBLT))
+            uint rop = IncludeLayeredWindows
+                ? SRCCOPY | CAPTUREBLT
+                : SRCCOPY;
+
+            if (!BitBlt(_memoryDc, 0, 0, Width, Height, _screenDc, 0, 0, rop))
                 return false;
 
             // GDI 가 비트맵에 다 쓴 뒤에 읽어야 한다.
             GdiFlush();
-
-            int length = Stride * Height;
-
-            if (buffer.Length != length)
-                buffer = new byte[length];
-
-            Marshal.Copy(_bits, buffer, 0, length);
 
             return true;
         }

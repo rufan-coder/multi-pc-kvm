@@ -40,7 +40,11 @@ namespace MultiPcKvm.Video
         private static readonly byte[] Magic = { (byte)'M', (byte)'K', (byte)'F', (byte)'T' };
         private const byte Version = 1;
 
-        private const int ChunkSize = 64 * 1024;
+        // 한 번에 읽고 보내는 조각 크기. (64KB 는 유선 1Gbps 에서 왕복이 너무 잦았다)
+        private const int ChunkSize = 1024 * 1024;
+
+        // 소켓 버퍼. 크면 상대 응답을 기다리지 않고 더 많이 흘려보낼 수 있다.
+        private const int SocketBufferSize = 4 * 1024 * 1024;
         private const int MaxFileNameBytes = 1024;
 
         private static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(30);
@@ -74,6 +78,10 @@ namespace MultiPcKvm.Video
                     return;
 
                 var listener = new TcpListener(IPAddress.Any, Constants.FileTransferPort);
+
+                // 받는 쪽 버퍼는 연결 전에 정해야 큰 창(window scaling)이 잡힌다.
+                // 대기 소켓에 정해 두면 받아들인 연결이 물려받는다.
+                listener.Server.ReceiveBufferSize = SocketBufferSize;
 
                 // 실패하면 예외를 그대로 던진다.
                 listener.Start();
@@ -157,6 +165,7 @@ namespace MultiPcKvm.Video
                 try
                 {
                     client.NoDelay = true;
+                    client.ReceiveBufferSize = SocketBufferSize;
                     NetworkStream stream = client.GetStream();
 
                     // ── 1) 허락 확인 (데이터를 받기 전에) ──
@@ -217,8 +226,13 @@ namespace MultiPcKvm.Video
                     await NetIo.WriteStatusAsync(stream, ok: true, string.Empty, cts.Token);
 
                     // ── 4) 내용 받기 ──
+                    //
+                    // 버퍼 두 개를 번갈아 쓴다.
+                    // 하나를 디스크에 쓰는 동안 다른 하나로 네트워크에서 다음 조각을 받는다.
                     using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                     byte[] buffer = new byte[ChunkSize];
+                    byte[] spare = new byte[ChunkSize];
+                    Task pendingWrite = Task.CompletedTask;
                     long received = 0;
                     var throttle = new ProgressThrottle(size);
 
@@ -232,22 +246,46 @@ namespace MultiPcKvm.Video
                         ChunkSize,
                         useAsync: true))
                     {
-                        while (received < size)
+                        try
                         {
-                            int want = (int)Math.Min(buffer.Length, size - received);
+                            while (received < size)
+                            {
+                                int want = (int)Math.Min(buffer.Length, size - received);
 
-                            cts.CancelAfter(IdleTimeout);
-                            int count = await stream.ReadAsync(buffer.AsMemory(0, want), cts.Token);
+                                // 조각을 꽉 채워 받는다. (작게 여러 번 쓰지 않도록)
+                                int count = 0;
 
-                            if (count == 0)
-                                throw new EndOfStreamException();
+                                while (count < want)
+                                {
+                                    cts.CancelAfter(IdleTimeout);
+                                    int n = await stream.ReadAsync(buffer.AsMemory(count, want - count), cts.Token);
 
-                            await file.WriteAsync(buffer.AsMemory(0, count), cts.Token);
-                            hash.AppendData(buffer, 0, count);
-                            received += count;
+                                    if (n == 0)
+                                        throw new EndOfStreamException();
 
-                            if (throttle.ShouldReport(received))
-                                ReportProgress(fileName, received, size, sending: false);
+                                    count += n;
+                                }
+
+                                // 앞 조각 디스크 쓰기가 끝나야 그 버퍼를 다시 쓸 수 있다.
+                                await pendingWrite;
+
+                                hash.AppendData(buffer, 0, count);
+                                pendingWrite = file.WriteAsync(buffer.AsMemory(0, count), cts.Token).AsTask();
+
+                                (buffer, spare) = (spare, buffer);
+                                received += count;
+
+                                if (throttle.ShouldReport(received))
+                                    ReportProgress(fileName, received, size, sending: false);
+                            }
+
+                            await pendingWrite;
+                        }
+                        catch
+                        {
+                            // 쓰던 것이 남아 있으면 끝날 때까지 기다린 뒤 파일을 닫는다. (예외는 무시)
+                            try { await pendingWrite; } catch { }
+                            throw;
                         }
 
                         await file.FlushAsync(cts.Token);
@@ -358,7 +396,8 @@ namespace MultiPcKvm.Video
                         ip,
                         Constants.FileTransferPort,
                         TimeSpan.FromSeconds(5),
-                        cancellationToken);
+                        cancellationToken,
+                        SocketBufferSize);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -402,28 +441,55 @@ namespace MultiPcKvm.Video
                         }
 
                         // ── 3) 내용 보내기 ──
+                        //
+                        // 버퍼 두 개를 번갈아 쓴다.
+                        // 지금 조각을 네트워크로 보내는 동안 다음 조각을 디스크에서 미리 읽는다.
                         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                         byte[] buffer = new byte[ChunkSize];
+                        byte[] spare = new byte[ChunkSize];
                         long sent = 0;
                         var throttle = new ProgressThrottle(size);
 
                         ReportProgress(fileName, 0, size, sending: true);
 
-                        while (sent < size)
+                        Task<int> pendingRead = size > 0
+                            ? ReadChunkAsync(file, buffer, size, cts.Token)
+                            : Task.FromResult(0);
+
+                        try
                         {
-                            int count = await file.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, size - sent)), cts.Token);
+                            while (sent < size)
+                            {
+                                int count = await pendingRead;
 
-                            if (count == 0)
-                                throw new IOException("보내는 도중 파일이 짧아졌습니다 (다른 프로그램이 파일을 바꿈)");
+                                if (count == 0)
+                                    throw new IOException("보내는 도중 파일이 짧아졌습니다 (다른 프로그램이 파일을 바꿈)");
 
-                            cts.CancelAfter(IdleTimeout);
-                            await stream.WriteAsync(buffer.AsMemory(0, count), cts.Token);
+                                byte[] current = buffer;
+                                (buffer, spare) = (spare, buffer);
 
-                            hash.AppendData(buffer, 0, count);
-                            sent += count;
+                                // 다음 조각 미리 읽기 시작
+                                long remaining = size - sent - count;
+                                pendingRead = remaining > 0
+                                    ? ReadChunkAsync(file, buffer, remaining, cts.Token)
+                                    : Task.FromResult(0);
 
-                            if (throttle.ShouldReport(sent))
-                                ReportProgress(fileName, sent, size, sending: true);
+                                hash.AppendData(current, 0, count);
+
+                                cts.CancelAfter(IdleTimeout);
+                                await stream.WriteAsync(current.AsMemory(0, count), cts.Token);
+
+                                sent += count;
+
+                                if (throttle.ShouldReport(sent))
+                                    ReportProgress(fileName, sent, size, sending: true);
+                            }
+                        }
+                        catch
+                        {
+                            // 미리 읽던 것이 끝날 때까지 기다린 뒤 파일을 닫는다. (예외는 무시)
+                            try { await pendingRead; } catch { }
+                            throw;
                         }
 
                         cts.CancelAfter(IdleTimeout);
@@ -469,6 +535,29 @@ namespace MultiPcKvm.Video
         // ═════════════════════════════════════════════════════
         //  공통
         // ═════════════════════════════════════════════════════
+
+        // 파일에서 조각 하나를 꽉 채워 읽는다. (끝에 닿으면 남은 만큼)
+        private static async Task<int> ReadChunkAsync(
+            FileStream file,
+            byte[] buffer,
+            long remaining,
+            CancellationToken cancellationToken)
+        {
+            int want = (int)Math.Min(buffer.Length, remaining);
+            int count = 0;
+
+            while (count < want)
+            {
+                int n = await file.ReadAsync(buffer.AsMemory(count, want - count), cancellationToken);
+
+                if (n == 0)
+                    break;
+
+                count += n;
+            }
+
+            return count;
+        }
 
         // WPF 함수(CanTransfer / ChooseSavePath)를 부른다. 예외가 나면 거절로 본다.
         private static bool Ask(Func<bool> call)
