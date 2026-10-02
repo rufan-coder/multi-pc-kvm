@@ -334,7 +334,9 @@ namespace MultiPcKvm.Video
                     localPath,
                     FileMode.Open,
                     FileAccess.Read,
-                    FileShare.Read,
+                    // 다른 프로그램이 쓰기로 열어 둔 파일(열린 엑셀, 로그 파일 등)도 보낼 수 있게 한다.
+                    // 보내는 도중 파일이 짧아지면 아래 읽기에서 "파일이 짧아졌습니다" 로 실패 처리된다.
+                    FileShare.ReadWrite | FileShare.Delete,
                     ChunkSize,
                     useAsync: true);
             }

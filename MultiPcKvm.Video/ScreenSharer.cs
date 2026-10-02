@@ -34,6 +34,9 @@ namespace MultiPcKvm.Video
         /// </summary>
         public int MaxFramesPerSecond { get; set; } = 15;
 
+        // 보내는 도중 CanView 를 다시 확인하는 간격
+        private static readonly TimeSpan AllowedRecheckInterval = TimeSpan.FromSeconds(1);
+
 
         // ── 시작 / 종료 ───────────────────────────────────────
 
@@ -207,7 +210,7 @@ namespace MultiPcKvm.Video
                     using (sessionToken.Register(() => { try { client.Close(); } catch { } }))
                     {
                         await Task.Factory.StartNew(
-                            () => StreamScreen(stream, sessionToken),
+                            () => StreamScreen(stream, ip, sessionToken),
                             CancellationToken.None,
                             TaskCreationOptions.LongRunning,
                             TaskScheduler.Default);
@@ -270,7 +273,11 @@ namespace MultiPcKvm.Video
         // 이 반복은 전용 스레드 하나에서 동기로 돈다. (await 로 스레드가 바뀌지 않게)
         //
         // 그만둘 때는 HandleClientAsync 가 줄을 닫아서 막혀 있던 Write 를 풀어 준다.
-        private void StreamScreen(NetworkStream stream, CancellationToken cancellationToken)
+        //
+        // 허락(CanView)은 연결할 때만이 아니라 1초마다 다시 확인한다.
+        // 조종이 끝났는데 보는 쪽이 줄을 안 끊는 경우(버그·조작된 프로그램)에도
+        // 화면이 계속 나가지 않게 하기 위해서다.
+        private void StreamScreen(NetworkStream stream, string ip, CancellationToken cancellationToken)
         {
             using var capture = new GdiScreenCapture();
             var encoder = new TileEncoder();
@@ -280,10 +287,23 @@ namespace MultiPcKvm.Video
             byte[] keepAlive = { VideoProtocol.TypeKeepAlive };
 
             long lastSent = Stopwatch.GetTimestamp();
+            long lastAllowedCheck = Stopwatch.GetTimestamp();
 
             while (!cancellationToken.IsCancellationRequested)
             {
                 long frameStart = Stopwatch.GetTimestamp();
+
+                // 1초마다 허락 다시 확인. 아니면 멈춘다. (줄은 HandleClientAsync 가 닫는다)
+                if (Stopwatch.GetElapsedTime(lastAllowedCheck) >= AllowedRecheckInterval)
+                {
+                    lastAllowedCheck = Stopwatch.GetTimestamp();
+
+                    if (!Allowed(ip))
+                    {
+                        Console.WriteLine($"화면 보내기 멈춤 (더 이상 허락되지 않음): {ip}");
+                        return;
+                    }
+                }
 
                 // 캡처 (보안 데스크톱 등으로 못 찍으면 이번 장은 건너뛴다)
                 if (capture.Capture(ref pixels))
