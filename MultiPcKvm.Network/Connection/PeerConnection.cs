@@ -21,6 +21,7 @@ namespace MultiPcKvm.Network.Connection
     /// - Unpair
     /// - HelloIdHigh / HelloIdLow
     /// - PairTokenRequest / PairTokenGrant
+    /// - MouseWheel / FileRequest
     ///
     /// UDP:
     /// - MouseMove
@@ -72,6 +73,16 @@ namespace MultiPcKvm.Network.Connection
         public bool IsConnected =>
             IsTcpConnected &&
             IsUdpReady;
+
+        /// <summary>
+        /// 지금 연결된 TCP 상대의 실제 IP 문자열. 연결이 없으면 null.
+        ///
+        /// IpAddress(검색에 잡힌 주소)와 다를 수 있다.
+        /// 화면 보기·파일 전송 허락(CanView / CanTransfer)에서 요청한 IP 와 비교할 때 이걸 쓰면
+        /// 상대가 랜선·와이파이 두 주소를 가진 경우에도 정확하다.
+        /// </summary>
+        public string? ConnectedIpAddress =>
+            Tcp.RemoteAddress?.ToString();
 
 
         // =========================================================
@@ -313,7 +324,8 @@ namespace MultiPcKvm.Network.Connection
                 // 전부 TCP 로 보낸다.
                 //
                 // ScreenInfo / PairRequest / PairResult / Unpair,
-                // HelloIdHigh / HelloIdLow / PairTokenRequest / PairTokenGrant 도 여기.
+                // HelloIdHigh / HelloIdLow / PairTokenRequest / PairTokenGrant,
+                // MouseWheel / FileRequest 도 여기.
                 // (App 쪽 peer.Tcp.SendAsync 우회 → peer.SendAsync 로 되돌려도 됨)
                 // -------------------------------------------------
 
@@ -342,6 +354,10 @@ namespace MultiPcKvm.Network.Connection
                 case MessageType.PairTokenRequest:
 
                 case MessageType.PairTokenGrant:
+
+                case MessageType.MouseWheel:
+
+                case MessageType.FileRequest:
 
                     await Tcp.SendAsync(
                         message);

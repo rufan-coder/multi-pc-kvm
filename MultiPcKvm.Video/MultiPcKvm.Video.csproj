@@ -1,14 +1,14 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <!-- 김기령님이 직접 실행하면서 개발할 수 있도록 콘솔 앱으로 둔다.
-         나중에 WPF 에 붙일 때가 되면 이 줄을 지워서 라이브러리로 바꾼다. -->
-    <OutputType>Exe</OutputType>
+    <!-- 라이브러리로 바꿨다. (WPF 가 참조해서 쓴다)
+         ScreenShareFactory 에서 ScreenViewer / ScreenSharer / FileTransferEngine 을 만든다. -->
 
-    <!-- 화면 캡처(Windows Graphics Capture)는 Windows 10 1803 이상의
-         WinRT API 라서 그냥 net10.0 으로는 쓸 수 없다.
-         버전을 명시해야 관련 클래스가 보인다. -->
-    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <!-- 지금 화면 캡처는 GDI(BitBlt) 로 해서 WinRT 가 필요 없다.
+         그래서 Wpf 와 같은 net10.0-windows 로 두었다. (Wpf 의 TargetFramework 를 올리지 않아도 된다)
+         나중에 Windows Graphics Capture / H.264 로 바꾸면
+         net10.0-windows10.0.19041.0 으로 올리고 Wpf 도 같이 올린다. -->
+    <TargetFramework>net10.0-windows</TargetFramework>
 
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
@@ -16,6 +16,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\MultiPcKvm.Common\MultiPcKvm.Common.csproj" />
+    <!-- 169.254 어댑터가 여럿일 때 나갈 어댑터를 고르는 LocalRoutes 를 쓴다. -->
+    <ProjectReference Include="..\MultiPcKvm.Network\MultiPcKvm.Network.csproj" />
   </ItemGroup>
 
 </Project>

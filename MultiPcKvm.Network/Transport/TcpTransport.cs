@@ -169,6 +169,24 @@ namespace MultiPcKvm.Network.Transport
         public bool IsConnected =>
             _connection?.Client.Connected == true;
 
+        /// <summary>
+        /// 지금 연결된 TCP 상대의 실제 IP. 연결이 없으면 null.
+        ///
+        /// 내가 건 줄이든 상대가 걸어온 줄이든 상대 쪽 주소다.
+        /// (검색에 잡힌 주소와 다를 수 있다. 예: 상대가 랜선·와이파이 주소를 둘 다 가진 경우)
+        /// </summary>
+        public IPAddress? RemoteAddress
+        {
+            get
+            {
+                ConnectionContext? context = _connection;
+
+                return context != null && context.Client.Connected
+                    ? context.PeerAddress
+                    : null;
+            }
+        }
+
 
         // =========================================================
         // 생성자
