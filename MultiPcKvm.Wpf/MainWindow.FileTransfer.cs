@@ -1,6 +1,8 @@
 using System.IO;    // Path, File, Directory. WPF 프로젝트는 System.IO 를 자동으로 넣어주지 않는다
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Controls;              // Button, ContextMenu, MenuItem (메인 창 [파일] 메뉴)
+using System.Windows.Controls.Primitives;   // PlacementMode
 using System.Windows.Media;
 using Microsoft.Win32;  // OpenFileDialog (WPF 용 파일 고르기 창)
 using MultiPcKvm.App;
@@ -12,7 +14,9 @@ namespace MultiPcKvm.Wpf
     // ─────────────────────────────────────────────────────────────
     //  MainWindow — 파일 보내기 · 받기
     //
-    //  버튼은 화면 보기 창(ViewerWindow)에 있다. (창 모드 위쪽 줄, 전체 화면이면 위쪽 가운데)
+    //  버튼은 두 곳에 있다. 하는 일은 같다.
+    //    · 메인 창: 조종 중인 기기 줄의 [파일] → 메뉴 [파일 보내기] [파일 받기]
+    //    · 화면 보기 창(ViewerWindow): 창 모드 위쪽 줄, 전체 화면이면 위쪽 가운데 막대
     //
     //  [파일 보내기] 조종하는 A → 조종당하는 B
     //    A 에서 파일 고르기 창이 뜬다 → 고른 파일을 B 로 보낸다
@@ -21,7 +25,8 @@ namespace MultiPcKvm.Wpf
     //  [파일 받기]  조종당하는 B → 조종하는 A
     //    A 가 B 에게 "파일 골라 줘"(MessageType.FileRequest) 를 보낸다
     //    → B 의 화면에 "보낼 파일 고르기" 창이 뜬다
-    //    → A 가 화면 보기 창으로 그 창을 보면서 고른다 (마우스·키보드가 B 로 가니까)
+    //    → A 가 그 창을 고른다. 화면 보기 창으로 보면서 골라도 되고,
+    //      화면 보기 없이 B 의 모니터를 직접 보면서 평소처럼 커서를 넘겨 골라도 된다.
     //    → B 가 고른 파일을 A 로 보낸다 → A 의 "다운로드\MultiPcKvm" 폴더에 저장된다
     //
     //  파일 데이터를 실제로 주고받는 것은 김기령님 파일 전송 기능(IFileTransfer)이 한다.
@@ -261,9 +266,44 @@ namespace MultiPcKvm.Wpf
         private static string Megabytes(long bytes) => $"{bytes / 1048576.0:0.0} MB";
 
 
-        // ── [파일 보내기] (조종하는 쪽, 화면 보기 창의 버튼) ──
+        // ── 메인 창: 조종 중인 기기 줄의 [파일] 버튼 ──
+        //
+        // 줄에 버튼이 이미 많아서(배치·삭제·화면·연결 끊기) 두 개를 더 넣으면 기기 이름이 가려진다.
+        // 그래서 [파일] 하나를 두고, 누르면 [파일 보내기] [파일 받기] 메뉴를 띄운다.
+        private void FileMenu_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is not Button button || button.Tag is not DeviceItem item)
+                return;
 
-        private async void SendFileFromViewer()
+            // 내가 이 기기를 조종 중일 때만. (버튼도 그때만 보이지만 혹시 몰라 한 번 더 확인)
+            if (_session == null || _connectedItem != item)
+            {
+                ShowHint("먼저 이 기기에 연결하세요.", 4);
+                return;
+            }
+
+            var send = new MenuItem { Header = "파일 보내기  (이 PC → 상대 PC)" };
+            send.Click += (s, args) => SendFilesToPeer(this);
+
+            var request = new MenuItem { Header = "파일 받기  (상대 PC → 이 PC)" };
+            request.Click += (s, args) => RequestFilesFromPeer();
+
+            var menu = new ContextMenu
+            {
+                PlacementTarget = button,
+                Placement = PlacementMode.Bottom,
+            };
+
+            menu.Items.Add(send);
+            menu.Items.Add(request);
+            menu.IsOpen = true;
+        }
+
+
+        // ── [파일 보내기] (조종하는 쪽. 메인 창 메뉴, 화면 보기 창 버튼) ──
+        //
+        // owner: 파일 고르기 창을 어느 창 위에 띄울지. (누른 버튼이 있는 창)
+        private async void SendFilesToPeer(Window? owner)
         {
             if (_fileTransfer == null)
             {
@@ -285,15 +325,14 @@ namespace MultiPcKvm.Wpf
                 return;
             }
 
-            // 내 PC 에서 고르는 창. 이 창이 뜨면 화면 보기 창이 비활성화되어 키보드가 내 PC 로 돌아온다.
+            // 내 PC 에서 고르는 창.
+            // 화면 보기 창에서 눌렀으면 그 창이 비활성화되어 키보드가 내 PC 로 돌아온다.
             // (그래야 파일 이름을 내 PC 에 칠 수 있다)
             var dialog = new OpenFileDialog
             {
                 Title = "상대 PC 로 보낼 파일 고르기 (여러 개 가능)",
                 Multiselect = true,
             };
-
-            Window? owner = _viewerWindow;
 
             if (dialog.ShowDialog(owner ?? this) != true || dialog.FileNames.Length == 0)
                 return;
@@ -302,9 +341,9 @@ namespace MultiPcKvm.Wpf
         }
 
 
-        // ── [파일 받기] (조종하는 쪽, 화면 보기 창의 버튼) ──
+        // ── [파일 받기] (조종하는 쪽. 메인 창 메뉴, 화면 보기 창 버튼) ──
 
-        private async void RequestFileFromViewer()
+        private async void RequestFilesFromPeer()
         {
             if (_fileTransfer == null)
             {
@@ -326,7 +365,7 @@ namespace MultiPcKvm.Wpf
                 await peer.SendAsync(new InputMessage { Type = MessageType.FileRequest });
 
                 ReportTransfer(
-                    "상대 PC 화면에 '보낼 파일 고르기' 창을 띄웠습니다. 이 화면에서 골라 주세요. " +
+                    "상대 PC 화면에 '보낼 파일 고르기' 창을 띄웠습니다. 상대 PC 화면에서 골라 주세요. " +
                     $"받은 파일은 이 PC 의 {ReceiveFolder()} 에 저장됩니다.", 10);
             }
             catch (Exception ex)
@@ -338,7 +377,7 @@ namespace MultiPcKvm.Wpf
 
         // ── 조종당하는 쪽: "파일 골라 줘" 를 받았다 (Pairing.OnPeerMessage 에서 화면 스레드로 넘어온다) ──
         //
-        // 이 PC 화면에 파일 고르기 창을 띄운다. 조종하는 사람이 화면 보기 창으로 보면서 고른다.
+        // 이 PC 화면에 파일 고르기 창을 띄운다. 조종하는 사람이 고른다. (화면 보기 창으로 보거나, 이 모니터를 직접 보면서)
         // 고르면 조종하는 PC 로 보낸다.
         private async Task HandleFileRequestAsync()
         {

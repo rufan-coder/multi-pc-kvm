@@ -131,6 +131,7 @@
                                         <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
 
                                     <!-- 연결 표시등
@@ -202,7 +203,21 @@
                                             Foreground="#4B5563" FontSize="11"
                                             VerticalAlignment="Center" />
 
+                                    <!-- 파일 보내기·받기. 내가 이 기기를 조종 중일 때만 보인다.
+                                         누르면 [파일 보내기] [파일 받기] 메뉴가 뜬다. (MainWindow.FileTransfer.cs)
+                                         화면 보기 창을 열지 않아도 쓸 수 있다. -->
                                     <Button Grid.Column="5"
+                                            Content="파일"
+                                            ToolTip="상대 PC 와 파일을 주고받습니다 (보내기 · 받기)"
+                                            Visibility="{Binding IsConnected, Converter={StaticResource BoolToVis}}"
+                                            Tag="{Binding}"
+                                            Click="FileMenu_Click"
+                                            Padding="8,5" Margin="0,0,6,0"
+                                            Background="Transparent" BorderBrush="#E3E5E9"
+                                            Foreground="#4B5563" FontSize="11"
+                                            VerticalAlignment="Center" />
+
+                                    <Button Grid.Column="6"
                                             Content="{Binding ActionText}"
                                             IsEnabled="{Binding CanAct}"
                                             Tag="{Binding}"

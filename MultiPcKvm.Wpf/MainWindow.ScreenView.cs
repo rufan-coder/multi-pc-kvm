@@ -146,8 +146,8 @@ namespace MultiPcKvm.Wpf
                 remoteSize: RemoteScreenSize,
                 setKeyboardToRemote: SetViewerKeyboard,
                 // 파일 버튼. (MainWindow.FileTransfer.cs)
-                sendFile: SendFileFromViewer,
-                requestFile: RequestFileFromViewer);
+                sendFile: () => SendFilesToPeer(_viewerWindow),
+                requestFile: RequestFilesFromPeer);
 
             // 창 주인(Owner)은 두지 않는다. 메인 창을 트레이로 숨겨도 이 창은 남아 있어야 한다.
             _viewerWindow.Closed += (s, args) => _viewerWindow = null;
