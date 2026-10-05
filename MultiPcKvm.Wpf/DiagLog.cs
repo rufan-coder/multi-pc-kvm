@@ -41,6 +41,14 @@ namespace MultiPcKvm.Wpf
     //    통이 비면 바로 디스크에 내려 쓴다(Flush). 그래서 프로그램이 갑자기 죽어도 거의 다 남는다.
     //    쓰는 동안에도 메모장으로 열어 볼 수 있게 공유 모드로 연다.
     //
+    //  ─── 콘솔 출력도 여기로 모은다 ───
+    //    김기령님 코드(검색·연결·영상·파일)와 KvmSession 은 기록을 Console.WriteLine 으로 남긴다.
+    //    WPF 프로그램(exe)에는 콘솔 창이 없어서 그 기록이 아무 데도 안 남았다.
+    //    그래서 콘솔 출력을 받아서 "[콘솔] ..." 으로 이 파일에 같이 적는다. (ConsoleToLog)
+    //
+    //    단, 검색처럼 3초마다 같은 줄을 찍는 것이 있어서 그대로 적으면 파일이 금방 찬다.
+    //    그래서 똑같은 줄은 10분에 한 번만 적는다. 내용이 바뀌면(예: "직접 253/253" → "이번엔 쉼") 바로 적는다.
+    //
     //  기록 실패는 무시한다. 기록 때문에 프로그램이 멈추면 안 된다.
     //  통이 가득 차면(1만 줄, 디스크가 멈춘 경우 등) 새 줄은 버린다. 부르는 쪽을 기다리게 하지 않는다.
     // ─────────────────────────────────────────────────────────────
@@ -64,6 +72,15 @@ namespace MultiPcKvm.Wpf
         public static void Start()
         {
             EnsureWriter();
+
+            // 콘솔 출력(김기령님 코드 등)도 이 파일로 모은다. (위 설명)
+            try
+            {
+                Console.SetOut(new ConsoleToLog());
+            }
+            catch
+            {
+            }
 
             Write("");
             Write("════════ 프로그램 시작 ════════");
@@ -115,6 +132,86 @@ namespace MultiPcKvm.Wpf
             }
             catch
             {
+            }
+        }
+
+        // ── 콘솔 출력 받기 ────────────────────────────────────
+        //
+        // Console.WriteLine 으로 쓴 글자를 받아서, 한 줄이 끝날 때마다 기록에 넣는다.
+        // 여러 스레드가 동시에 쓸 수 있어서 lock 으로 한 줄씩 모은다.
+        private sealed class ConsoleToLog : TextWriter
+        {
+            private readonly StringBuilder _line = new StringBuilder();
+            private readonly object _lock = new object();
+
+            // 같은 줄을 마지막으로 적은 시각. 10분 안에 똑같은 줄이 오면 적지 않는다.
+            private readonly Dictionary<string, DateTime> _lastWritten = new Dictionary<string, DateTime>();
+            private static readonly TimeSpan RepeatInterval = TimeSpan.FromMinutes(10);
+
+            public override Encoding Encoding => Encoding.UTF8;
+
+            public override void Write(char value)
+            {
+                lock (_lock)
+                {
+                    if (value == '\n')
+                        EndLine();
+                    else if (value != '\r')
+                        _line.Append(value);
+                }
+            }
+
+            public override void Write(string? value)
+            {
+                if (value == null)
+                    return;
+
+                lock (_lock)
+                {
+                    foreach (char c in value)
+                    {
+                        if (c == '\n')
+                            EndLine();
+                        else if (c != '\r')
+                            _line.Append(c);
+                    }
+                }
+            }
+
+            public override void WriteLine(string? value)
+            {
+                lock (_lock)
+                {
+                    Write(value);
+                    EndLine();
+                }
+            }
+
+            public override void WriteLine() => Write('\n');
+
+            // 한 줄이 끝났다. (lock 안에서 부른다)
+            private void EndLine()
+            {
+                string text = _line.ToString().Trim();
+                _line.Clear();
+
+                // 빈 줄은 적지 않는다. (화면 정리용으로 찍는 빈 줄이 많다)
+                if (text.Length == 0)
+                    return;
+
+                DateTime now = DateTime.Now;
+
+                if (_lastWritten.TryGetValue(text, out DateTime last) && now - last < RepeatInterval)
+                    return;
+
+                // 기억이 너무 많아지면 비운다. (줄 종류가 1천 개를 넘을 일은 거의 없다)
+                if (_lastWritten.Count > 1000)
+                    _lastWritten.Clear();
+
+                _lastWritten[text] = now;
+
+                // 바깥 DiagLog.Write 로 넣는다. (그냥 Write 라고 쓰면 이 클래스의 Write 가 불려서 무한 반복)
+                DiagLog.Write("[콘솔] " + text);
             }
         }
 

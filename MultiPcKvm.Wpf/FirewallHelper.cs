@@ -53,8 +53,9 @@ namespace MultiPcKvm.Wpf
         private const int ProtoAny = 256;
 
         // 우리가 넣는 규칙 이름. 다시 누르면 지우고 새로 넣는다. (중복 방지)
-        private const string UdpRuleName = "MultiPcKvm (UDP)";
-        private const string TcpRuleName = "MultiPcKvm (TCP)";
+        // internal: 삭제(Uninstaller)가 같은 이름으로 지운다.
+        internal const string UdpRuleName = "MultiPcKvm (UDP)";
+        internal const string TcpRuleName = "MultiPcKvm (TCP)";
 
         // 들어와야 하는 (프로토콜, 포트)
         private static readonly (int Protocol, int Port)[] Needed =

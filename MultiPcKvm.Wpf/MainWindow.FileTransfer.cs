@@ -190,7 +190,8 @@ namespace MultiPcKvm.Wpf
         //
         // 다운로드 폴더는 사용자가 D 드라이브 등으로 옮겼을 수 있어서 Windows 에 물어본다.
         // 물어보지 못하면 기본 위치(사용자 폴더\Downloads)를 쓴다.
-        private static string ReceiveFolder()
+        // internal: 삭제(Uninstaller)도 같은 폴더를 찾는 데 쓴다.
+        internal static string ReceiveFolder()
         {
             string? downloads = null;
 

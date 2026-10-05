@@ -14,6 +14,8 @@ namespace MultiPcKvm.Wpf
     //    그 밖 (사용자가 직접 켬, 또는 설정이 꺼져 있음)
     //      → 창을 띄운다.
     //
+    //  맨 먼저: Uninstall.exe 로 켜졌으면(또는 --uninstall) 삭제만 하고 끝낸다. (Uninstaller.cs)
+    //
     //  그 전에 두 가지를 먼저 처리한다.
     //    --wait-pid 번호 : [관리자 권한으로 다시 시작] 으로 켜졌다. 이전 프로그램이 끝날 때까지 기다린다.
     //    "관리자 권한으로 실행" 이 켜져 있는데 지금 일반 권한이면 → 확인 창을 띄워 관리자로 다시 실행하고 끝낸다.
@@ -22,6 +24,18 @@ namespace MultiPcKvm.Wpf
     {
         private void App_Startup(object sender, StartupEventArgs e)
         {
+            // 0) 삭제 모드. 다른 일(DB 열기·관리자 재실행·검색)은 하나도 하지 않는다.
+            //    (DB 를 열면 지우려는 파일을 다시 만들게 된다)
+            if (Uninstaller.IsRequested(e.Args))
+            {
+                Uninstaller.Run();
+                Shutdown();
+                return;
+            }
+
+            // 프로그램 폴더에 Uninstall.exe 가 있는지 챙긴다. (없으면 만든다)
+            Uninstaller.EnsureUninstallExe();
+
             bool fromAutoStart = e.Args.Any(a =>
                 string.Equals(a, AutoStart.Argument, StringComparison.OrdinalIgnoreCase));
 

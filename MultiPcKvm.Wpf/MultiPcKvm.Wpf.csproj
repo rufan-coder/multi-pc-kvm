@@ -25,6 +25,20 @@
     <Using Remove="System.Drawing" />
   </ItemGroup>
 
+  <!-- 삭제 프로그램 Uninstall.exe 만들기.
+       실행 파일(MultiPcKvm.Wpf.exe)을 이름만 바꿔 복사한다. 이름이 Uninstall 이면 삭제 모드로 켜진다. (Uninstaller.cs)
+       빌드(bin 폴더)와 게시(배포 폴더) 둘 다 만든다.
+       (게시 방법에 따라 빠지더라도, 프로그램이 처음 켜질 때 없으면 만든다. Uninstaller.EnsureUninstallExe)
+       ※ 게시할 때 "단일 파일" 은 켜지 말 것. 단일 파일이면 프로그램 전체가 한 번 더 복사되어 크기가 두 배가 된다. -->
+  <Target Name="MakeUninstallExeAfterBuild" AfterTargets="Build"
+          Condition="Exists('$(OutDir)$(AssemblyName).exe')">
+    <Copy SourceFiles="$(OutDir)$(AssemblyName).exe" DestinationFiles="$(OutDir)Uninstall.exe" SkipUnchangedFiles="true" />
+  </Target>
+  <Target Name="MakeUninstallExeAfterPublish" AfterTargets="Publish;FileSystemPublish"
+          Condition="Exists('$(PublishDir)$(AssemblyName).exe')">
+    <Copy SourceFiles="$(PublishDir)$(AssemblyName).exe" DestinationFiles="$(PublishDir)Uninstall.exe" />
+  </Target>
+
   <ItemGroup>
     <ProjectReference Include="..\MultiPcKvm.App\MultiPcKvm.App.csproj" />
     <ProjectReference Include="..\MultiPcKvm.Common\MultiPcKvm.Common.csproj" />
