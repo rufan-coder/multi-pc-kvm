@@ -146,6 +146,10 @@ namespace MultiPcKvm.Wpf
             // (트레이에 숨긴 채로 시작하면 창이 안 뜨므로, 그때는 App 이 StartServices 를 직접 부른다)
             Loaded += (s, e) => StartServices();
 
+            // 이 창이 다시 선택되면, 방화벽이 아직 허용이 아닐 때 바로 다시 확인한다.
+            // (처음 실행 때 Windows 확인 창에서 [허용] 을 누르고 돌아온 경우. MainWindow.Firewall.cs)
+            Activated += (s, e) => RecheckFirewallIfNeeded(3_000);
+
             // 창이 완전히 닫히면 프로그램을 끝낸다.
             // App.xaml 의 ShutdownMode 가 OnExplicitShutdown 이라 직접 불러야 한다.
             // (트레이로 숨기는 동안 창이 없어도 프로그램이 꺼지지 않게 하려고 그렇게 했다)
@@ -510,6 +514,9 @@ namespace MultiPcKvm.Wpf
             //    · 그 밖에는 5분마다 한 번. (누가 방화벽 설정을 직접 바꾼 경우 대비)
             //    예전에는 1분마다 했는데, 규칙 수백 개를 하나씩 읽는 일이라 배터리·CPU 를 계속 썼다.
             //    네트워크가 바뀔 때 바로 보므로 오히려 더 빨리 알아챈다.
+            // 켠 직후에는 허용이 아닌 동안 10초마다 다시 본다. (처음 실행 때 Windows 확인 창 대응)
+            RecheckFirewallAfterStart();
+
             _firewallCount++;
 
             long changedAt = Interlocked.Read(ref _networkChangedAt);

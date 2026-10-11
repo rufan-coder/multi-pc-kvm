@@ -40,6 +40,45 @@ namespace MultiPcKvm.Wpf
         // 마지막으로 기록한 확인 결과. 같으면 다시 기록하지 않는다.
         private string? _lastFirewallDetail;
 
+        // 마지막 확인 결과(아직 확인 전이면 null)와 확인한 시각 (Environment.TickCount64)
+        private FirewallStatus? _firewallStatus;
+        private long _firewallCheckedAt;
+
+        // 프로그램을 켠 시각 (Environment.TickCount64). 켠 직후 몇 분은 방화벽을 자주 다시 확인한다.
+        private readonly long _startedAt = Environment.TickCount64;
+
+        // ── 처음 켤 때 Windows 확인 창 문제 ──
+        //
+        //  처음 실행하면 Windows 가 "이 앱의 일부 기능을 차단했습니다" 창을 띄운다.
+        //  그런데 우리 확인(CheckFirewallAsync)은 켜자마자 돌아서, 사용자가 그 창에서 [허용] 을 누르기 "전" 결과를 보여준다.
+        //  예전에는 5분 뒤에야 다시 확인해서, [허용] 을 눌렀는데도 "허용 규칙 없음" 이 한참 떠 있었다.
+        //
+        //  그래서 허용이 아닌 동안에는
+        //    · 켠 뒤 3분 동안 10초마다 다시 확인한다. (Tick)
+        //    · 이 창이 다시 선택될 때 바로 다시 확인한다. (Windows 확인 창을 닫으면 보통 이 창으로 돌아온다)
+        //  허용으로 확인되면 더는 자주 보지 않는다. (규칙 수백 개를 읽는 일이라 계속 하면 낭비)
+        //
+        //  ※ Windows 확인 창은 고른 네트워크 종류(보통 "개인")만 허용하고 나머지는 차단 규칙을 만든다.
+        //    지금 네트워크가 "공용"(학교·카페 와이파이, 랜선 직결 등)이면 [허용] 을 눌러도 차단으로 나오는 게 맞다.
+        //    그때는 [방화벽 허용] 버튼을 누르면 모든 네트워크 종류에서 우리 포트를 연다.
+        private void RecheckFirewallIfNeeded(int minGapMs)
+        {
+            if (_firewallStatus is not FirewallStatus status || status == FirewallStatus.Allowed)
+                return;     // 아직 첫 확인 전이거나 이미 허용
+
+            if (Environment.TickCount64 - _firewallCheckedAt < minGapMs)
+                return;
+
+            _ = CheckFirewallAsync();
+        }
+
+        // Tick 에서 부른다. 켠 뒤 3분 동안, 허용이 아니면 10초마다 다시 확인.
+        private void RecheckFirewallAfterStart()
+        {
+            if (Environment.TickCount64 - _startedAt < 180_000)
+                RecheckFirewallIfNeeded(10_000);
+        }
+
         // 네트워크가 바뀐 시각 (Environment.TickCount64). 0 이면 바뀐 적 없음. Tick 이 보고 방화벽을 다시 확인한다.
         private long _networkChangedAt;
 
@@ -70,6 +109,10 @@ namespace MultiPcKvm.Wpf
                 // (화면 스레드에서 하면 그동안 창이 멈춘다)
                 FirewallStatus status = await Task.Run(() => FirewallHelper.Check(out detail));
 
+                FirewallStatus? before = _firewallStatus;
+                _firewallStatus = status;
+                _firewallCheckedAt = Environment.TickCount64;
+
                 // 결과가 바뀌었을 때만 기록한다.
                 if (detail != _lastFirewallDetail)
                 {
@@ -84,10 +127,19 @@ namespace MultiPcKvm.Wpf
                 FirewallText.Text = status switch
                 {
                     FirewallStatus.Allowed => "방화벽: 허용됨",
-                    FirewallStatus.Missing => "방화벽: 허용 규칙 없음 → 다른 PC 가 이 PC 를 못 찾을 수 있습니다",
-                    FirewallStatus.Blocked => "방화벽: 차단됨 → 다른 PC 가 이 PC 를 못 찾습니다",
+                    FirewallStatus.Missing => "방화벽: 허용 규칙 없음 → [방화벽 허용] 을 눌러 주세요",
+                    FirewallStatus.Blocked => "방화벽: 지금 네트워크에서 차단됨 → [방화벽 허용] 을 눌러 주세요",
                     _                      => "방화벽: 확인하지 못했습니다",
                 };
+
+                // 마우스를 올리면 자세한 이유를 보여준다. (어느 포트·어느 네트워크 종류에서 막혔는지)
+                FirewallText.ToolTip = status == FirewallStatus.Blocked
+                    ? detail + "\nWindows 확인 창의 [허용] 은 고른 네트워크 종류만 엽니다. 지금 네트워크가 다른 종류면 차단으로 나옵니다."
+                    : detail;
+
+                // 막혀 있다가 허용으로 바뀌었으면 알려준다. (Windows 확인 창에서 [허용] 을 누른 경우 등)
+                if (before is FirewallStatus old && old != FirewallStatus.Allowed && status == FirewallStatus.Allowed)
+                    ShowHint("방화벽 허용을 확인했습니다.", 4);
 
                 // 규칙이 없거나 막혀 있을 때만 버튼을 누를 수 있다.
                 FirewallButton.IsEnabled =
