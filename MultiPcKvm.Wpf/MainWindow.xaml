@@ -158,7 +158,8 @@
                                         </Ellipse.Style>
                                     </Ellipse>
 
-                                    <StackPanel Grid.Column="1">
+                                    <!-- 마우스를 올리면 연결 통계(연결 횟수·마지막 연결·평균 지연)를 보여준다. (6주차) -->
+                                    <StackPanel Grid.Column="1" ToolTip="{Binding DetailText}">
                                         <TextBlock Text="{Binding Name}"
                                                    FontSize="14" FontWeight="SemiBold" />
                                         <TextBlock Text="{Binding StatusText}"

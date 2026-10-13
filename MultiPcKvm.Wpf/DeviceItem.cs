@@ -120,6 +120,16 @@ namespace MultiPcKvm.Wpf
             set => Set(ref _isOnline, value);
         }
 
+        // 목록에 마우스를 올리면 보이는 연결 통계. (6주차)
+        // 예) "연결 3회 · 마지막 연결 10/12 14:03 · 평균 지연 2.1ms"
+        // 저장된 기기만 채운다. null 이면 풍선 도움말이 뜨지 않는다.
+        private string? _detailText;
+        public string? DetailText
+        {
+            get => _detailText;
+            set => Set(ref _detailText, value);
+        }
+
         // 버튼에 표시될 글자
         // 내가 조종 중이든, 상대가 나를 조종 중이든 [연결 끊기] 로 보인다.
         public string ActionText => IsConnected || IsControllingMe ? "연결 끊기" : "연결";

@@ -56,6 +56,10 @@ namespace MultiPcKvm.Wpf
             _cleanedUp = true;
 
             _timer.Stop();
+
+            // 열려 있는 연결 기록을 닫는다. (6주차) 줄을 내리기 전에 해야 이유가 "프로그램 종료" 로 남는다.
+            EndConnectionLogs("프로그램 종료");
+
             TearDownPeer();
             _discovery?.Stop();
             _tray.Dispose();

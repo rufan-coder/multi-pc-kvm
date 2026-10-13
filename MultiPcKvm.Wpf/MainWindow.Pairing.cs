@@ -156,6 +156,9 @@ namespace MultiPcKvm.Wpf
                 //
                 // 이걸 안 지우면 상대가 끊은 뒤에도 "조종당하는 중" 으로 남아서
                 // 내 [연결] 버튼이 계속 잠겨 있다.
+                //
+                // 끊긴 이유를 먼저 적어 둔다. 연결 기록은 Tick 이 닫는다. (CheckIncomingLog, 6주차)
+                _inEndReason = "상대가 끊음";
                 _incomingPaired = false;
 
                 // 상대가 눌러놓고 간 키가 있으면 떼준다.
@@ -176,7 +179,7 @@ namespace MultiPcKvm.Wpf
                     // notifyPeer: false — 상대는 이미 끊었으니 다시 알릴 필요 없다.
                     //                    알리면 서로 "끊어" 를 주고받으며 핑퐁이 된다.
                     if (_session != null)
-                        Disconnect(notifyPeer: false);
+                        Disconnect(notifyPeer: false, reason: "상대가 끊음");
 
                     ShowHint($"{_peerItem?.Name} 이(가) 연결을 끊었습니다.");
                 });
@@ -235,6 +238,7 @@ namespace MultiPcKvm.Wpf
                         return;
 
                     _lastInputAt = DateTime.Now;
+                    Interlocked.Increment(ref _inputsReceived);   // 연결 기록의 메시지 수 (6주차)
                     _receiver?.Apply(message);
                     return;
             }
@@ -304,7 +308,12 @@ namespace MultiPcKvm.Wpf
                     // 상대가 내 코드를 맞혔으면 나도 상대를 신뢰 기기로 저장한다.
                     // (DB 는 화면 담당 스레드에서만 쓰기로 했으므로 여기 안에서 부른다)
                     if (_peerItem != null)
+                    {
                         SaveTrustedDevice(_peerItem);
+
+                        // 연결 기록을 "연결 중" 으로 남긴다. (6주차, MainWindow.ConnectionLog.cs)
+                        BeginIncomingLog(_peerItem);
+                    }
 
                     // 코드로 승인했으면, 다음부터 코드 없이 들어올 열쇠를 만들어 준다.
                     // 누가 보냈는지 모르면(예전 버전) 만들지 않는다. 엉뚱한 기기에 저장될 수 있다.

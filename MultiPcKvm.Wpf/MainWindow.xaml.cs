@@ -324,6 +324,9 @@ namespace MultiPcKvm.Wpf
                 }
             }
 
+            // 조종당하던 연결이 끝났으면 연결 기록을 닫는다. (6주차, MainWindow.ConnectionLog.cs)
+            CheckIncomingLog();
+
             // 3) 상대가 나를 조종 중인지 확인한다.
             bool beingControlled = IsBeingControlled();
 

@@ -3,7 +3,8 @@
   <PropertyGroup>
     <!-- 라이브러리다. (WPF 가 참조해서 쓴다)
          예전에는 개발·시험용 콘솔 프로그램(Exe)이었는데, 그러면 배포 폴더에 MultiPcKvm.App.exe 가 같이 들어가서
-         사용자가 잘못 실행할 수 있었다. 시험용 Program.cs 와 Storage/DeviceStoreDemo.cs 는 지웠다. -->
+         사용자가 잘못 실행할 수 있었다. 시험용 Program.cs 는 지웠다.
+         DB 시연은 Storage/DeviceStoreDemo.Run, 저장소 검사는 MultiPcKvm.Tests 프로젝트에서 한다. -->
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>

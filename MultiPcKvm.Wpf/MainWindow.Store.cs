@@ -30,7 +30,7 @@ namespace MultiPcKvm.Wpf
         // 여기 있는 함수들이 화면과 DeviceRepository 를 잇는다.
         // SQL 은 전부 DeviceRepository 안에 있고, 여기서는 결과만 받아서 화면에 반영한다.
         //
-        //   켤 때           OpenStore          → R (목록)
+        //   켤 때           OpenStore          → R (통합 목록: 기기 + 배치 + 연결 통계, 6주차)
         //   연결 코드 통과   SaveTrustedDevice  → C 또는 U
         //   이름·IP 변경    UpdateSavedDevice  → R (한 대) + U
         //   [삭제] 버튼     DeleteDevice_Click → D
@@ -44,12 +44,31 @@ namespace MultiPcKvm.Wpf
                 db.EnsureCreated();
                 _store = new DeviceRepository(db);
 
-                List<TrustedDevice> savedList = _store.GetAll();
-                DiagLog.Write($"저장된 기기 {savedList.Count}대 불러옴");
+                // 지난번에 프로그램이 갑자기 꺼져서 "연결 중" 으로 남은 연결 기록을 닫는다. (6주차)
+                int dangling = _store.CloseDanglingConnections("프로그램이 비정상 종료됨");
 
-                foreach (TrustedDevice saved in savedList)
+                if (dangling > 0)
+                    DiagLog.Write($"남은 연결 기록 {dangling}건 정리 (지난번 비정상 종료)");
+
+                // 기기 + 화면 배치 + 연결 통계를 JOIN 한 번으로 읽는다. (6주차)
+                //
+                // 예전에는 기기 목록을 읽고, 연결할 때 기기마다 배치를 또 읽었다. (기기 수만큼 더 묻기)
+                // 이제 켤 때 한 번에 읽어서 배치는 _layoutCache 에 미리 넣어 둔다.
+                List<DeviceDetail> savedList = _store.GetAllDetails();
+
+                if (_store.LastResult != StoreResult.Ok)
+                    throw new InvalidOperationException(_store.LastMessage);
+
+                DiagLog.Write($"저장된 기기 {savedList.Count}대 불러옴 (기기·배치·연결 기록 통합 조회 1번)");
+
+                foreach (DeviceDetail detail in savedList)
                 {
-                    DiagLog.Write($"  저장됨 | {saved.DeviceName} {saved.LastIp} {saved.DeviceId} 신뢰={(saved.IsTrusted ? 1 : 0)}");
+                    TrustedDevice saved = detail.Device;
+
+                    DiagLog.Write($"  저장됨 | {saved.DeviceName} {saved.LastIp} {saved.DeviceId} 신뢰={(saved.IsTrusted ? 1 : 0)} | {DescribeDetail(detail)}");
+
+                    // 배치가 없는 기기도 null 로 넣어 둔다. ("없다" 도 다시 묻지 않게. GetSavedLayout 참고)
+                    _layoutCache[saved.DeviceId] = detail.Layout;
 
                     // 신뢰가 취소된 기기(is_trusted = 0)는 띄우지 않는다.
                     if (!saved.IsTrusted)
@@ -65,6 +84,7 @@ namespace MultiPcKvm.Wpf
                         IsOnline = false,       // 검색에 잡히기 전까지는 꺼진 걸로 본다
                         LastSeen = DateTime.MinValue,
                         StatusText = OfflineText(saved.LastSeenAt),
+                        DetailText = DescribeDetail(detail),
                     });
                 }
             }

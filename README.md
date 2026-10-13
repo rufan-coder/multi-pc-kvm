@@ -36,7 +36,10 @@ MultiPcKvm
 │   ├─ 커서 넘기기 (InputRouter, ScreenLayout: 화면 배치)
 │   ├─ 저장된 기기 열쇠 (PairToken)
 │   ├─ 받은 파일 이름 거르기 (ReceivedFileName)
-│   └─ 로컬 DB (Storage: SQLite, 저장된 기기·배치·설정)
+│   └─ 로컬 DB (Storage: SQLite, 저장된 기기·배치·설정·연결 기록)
+│
+├─ MultiPcKvm.Tests      ← 이두람 (저장소 검사, 배포에 안 들어감)
+│   └─ DeviceRepository 검사 (임시 DB 에서 200·201·400·403·404·409·500 확인)
 │
 └─ MultiPcKvm.Wpf        ← 이두람 (실행 프로그램)
     ├─ 메인 창 (기기 목록, 연결 코드 4자리, 화면 배치, 설정, 방화벽)
@@ -76,6 +79,12 @@ MultiPcKvm
 | 방화벽 규칙 (버튼 눌렀을 때) | `MultiPcKvm (UDP)`, `MultiPcKvm (TCP)` |
 
 프로그램 폴더의 `Uninstall.exe` 를 실행하면 위 것을 전부 지운다. (받은 파일은 물어보고 지운다)
+
+## 검사
+
+VS 에서 `MultiPcKvm.Tests` → [시작 프로젝트로 설정] → Ctrl+F5.
+임시 폴더에 시험용 DB 를 만들어 검사하고 끝나면 지운다. (실제 `kvm.db` 는 건드리지 않는다)
+마지막 줄에 `통과 n · 실패 0` 이 나오면 정상이다.
 
 ## 협업 규칙
 

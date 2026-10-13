@@ -442,6 +442,9 @@ namespace MultiPcKvm.Wpf
                 _connectedItem = item;
                 item.IsConnected = true;
 
+                // 연결 기록을 "연결 중" 으로 남긴다. (6주차, MainWindow.ConnectionLog.cs)
+                BeginOutgoingLog(item);
+
                 HintText.Text = CrossHint(_session.Router.EffectivePlacement.Side) + " " +
                     "넘어가 있는 동안에는 이 PC 의 키보드·마우스가 동작하지 않습니다.";
             }
@@ -509,7 +512,7 @@ namespace MultiPcKvm.Wpf
                 if (result != PairOk)
                 {
                     // 자동으로는 더 붙을 수 없다. 조종을 멈추고 사용자에게 넘긴다.
-                    Disconnect();
+                    Disconnect(reason: "다시 연결 실패");
 
                     // 열쇠가 거절됐으면 그 열쇠는 버린다. 다음 [연결] 에서 코드를 묻게 된다.
                     if (result == PairBadToken && _peerItem != null)
@@ -616,12 +619,17 @@ namespace MultiPcKvm.Wpf
         //
         // notifyPeer: 상대에게 "그만 조종할게" 를 보낼지.
         //   내가 끊을 때는 보낸다. 상대가 끊어서 따라 끊을 때는 안 보낸다.
-        private void Disconnect(bool notifyPeer = true)
+        //
+        // reason: 연결 기록(connection_log)에 남길 끊긴 이유. (6주차)
+        private void Disconnect(bool notifyPeer = true, string reason = "이 PC 에서 끊음")
         {
             bool wasControlling = _session != null;
 
             if (wasControlling)
                 DiagLog.Write($"조종 멈춤 | 상대에게 알림 {(notifyPeer ? "보냄" : "안 보냄(상대가 먼저 끊음)")}");
+
+            // 연결 기록을 "종료" 로 바꾼다. 세션을 멈추기 전에 해야 평균 지연·보낸 수를 읽을 수 있다.
+            EndOutgoingLog(reason);
 
             // KvmSession.Stop() 이 삼키기를 풀고 눌린 키를 정리한다.
             _session?.Stop();
@@ -676,6 +684,9 @@ namespace MultiPcKvm.Wpf
             // 1) 입력 받기를 바로 멈춘다.
             _incomingPaired = false;
 
+            // 연결 기록을 "종료" 로 바꾼다. (6주차)
+            EndIncomingLog("이 PC 에서 끊음");
+
             // 2) 상대가 눌러놓은 키·마우스 버튼이 있으면 떼준다.
             //    안 하면 Shift 등이 눌린 채로 남을 수 있다.
             _receiver?.ReleaseAll();
@@ -715,7 +726,7 @@ namespace MultiPcKvm.Wpf
         // 대기 상태까지 완전히 내린다.
         private void TearDownPeer()
         {
-            Disconnect();
+            Disconnect(reason: "연결 정리");
 
             _receiver?.ReleaseAll();
             _receiver = null;

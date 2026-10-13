@@ -117,6 +117,12 @@ namespace MultiPcKvm.App
         public long MovesSent => Interlocked.Read(ref _movesSent);
         public long MovesDropped => Interlocked.Read(ref _movesDropped);
 
+        // 클릭·키·휠 등 이동이 아닌 메시지를 보낸 수. (6주차: 연결 기록의 message_count 용)
+        private long _reliableSent;
+
+        // 이 연결에서 상대에게 보낸 입력 메시지 전체 수 (이동 + 클릭·키·휠)
+        public long MessagesSent => Interlocked.Read(ref _movesSent) + Interlocked.Read(ref _reliableSent);
+
         // 전송이 실패한 횟수와 마지막 오류.
         //
         // 예전에는 Console.WriteLine 으로 찍었는데,
@@ -322,6 +328,7 @@ namespace MultiPcKvm.App
                     {
                         await SendOneAsync(reliable.Message, reliable.ViaTcp);
                         Interlocked.Decrement(ref _pendingReliable);
+                        Interlocked.Increment(ref _reliableSent);
                     }
 
                     // ── 2) 마우스 이동은 최신 것 하나만 ──
