@@ -37,7 +37,9 @@ namespace MultiPcKvm.App.Storage
         //   1 : 3주차 DDL
         //   2 : screen_layout 에 edge_offset 추가 (화면 배치를 칸이 아니라 자유 위치로)
         //   3 : device 에 token_out, token_in 추가 (저장된 기기는 코드 없이 연결)
-        public const int SchemaVersion = 3;
+        //   4 : connection_log 에 연결 시각 색인 추가 (7주차 연결 기록 목록을 최신순으로 나눠 읽기)
+        //       색인만 더한 것이라 예전 DB 도 아래 DDL(IF NOT EXISTS)이 켤 때 알아서 만든다.
+        public const int SchemaVersion = 4;
 
         public string FilePath { get; }
 
@@ -247,6 +249,10 @@ CREATE INDEX IF NOT EXISTS idx_screen_layout_device
 
 CREATE INDEX IF NOT EXISTS idx_connection_log_device_time
     ON connection_log ( device_id, connected_at DESC );
+
+-- 버전 4 : 모든 기기의 기록을 최신순으로 한 페이지씩 읽을 때 (기기 조건이 없을 때) 쓴다
+CREATE INDEX IF NOT EXISTS idx_connection_log_time
+    ON connection_log ( connected_at DESC );
 ";
     }
 }

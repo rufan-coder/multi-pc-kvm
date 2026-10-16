@@ -9,7 +9,7 @@ using MultiPcKvm.App;
 using MultiPcKvm.App.Storage;
 
 // ─────────────────────────────────────────────────────────────
-//  저장소(DeviceRepository) 검사 (6주차)
+//  저장소(DeviceRepository) 검사 (6주차 · 7주차)
 //
 //  실행하면 아래를 차례로 확인하고, 항목마다 ✔ / ✘ 와 결과 코드(200·201·400·403·404·409·500)를 찍는다.
 //
@@ -17,6 +17,12 @@ using MultiPcKvm.App.Storage;
 //    B. 상태 변경 API    : 연결 기록 시작(201) → 종료(200), 남의 기록(403), 없음(404), 두 번 종료(409), 잘못된 값(400)
 //    C. 통합 조회 (JOIN) : 기기 + 배치 + 연결 통계를 한 번에(200), 없는 기기(404), N+1 비교
 //    D. 그 밖            : 비정상 종료 정리, 기기 삭제 시 기록도 함께 삭제(CASCADE)
+//
+//  7주차 — 연결 기록 목록 (GetConnectionHistory)
+//    E. 페이지 · 정렬    : 기본값(page=1, size=10, 최신순), 마지막·빈 페이지, 겹침 없음, 정렬 4종
+//    F. 필터 · 검색      : 상태(open/closed), 키워드, 둘 다(AND), LIKE 특수 글자, SQL 인젝션 시도
+//    G. 잘못된 조건      : page·size·sort·status·keyword 가 잘못되면 400, 빈 값은 기본값, DB 고장 500
+//    H. 대량 데이터      : 연결 기록 10만 줄에서 첫·마지막 페이지, 복합 조건 시간
 //
 //  실제 DB(%AppData%\MultiPcKvm\kvm.db)는 건드리지 않는다. 임시 폴더에 시험용 DB 를 만들고 끝나면 지운다.
 //  실패한 항목 수를 종료 코드로 돌려준다. (0 이면 전부 통과)
@@ -240,6 +246,244 @@ Check("  지워진 기기의 기록 종료 시도 → 404", repo.EndConnection(l
 
 
 // ═════════════════════════════════════════════════════════
+//  7주차 — 연결 기록 목록: 페이지 · 정렬 · 필터 · 검색
+//
+//  위(A~D)와 섞이지 않게 시험용 DB 를 하나 더 만든다. (history.db)
+//  기기 4대, 연결 기록 26줄. 기대값은 아래 made 목록에서 직접 계산해서 비교한다.
+// ═════════════════════════════════════════════════════════
+
+var hdb = new KvmDatabase(Path.Combine(folder, "history.db"));
+hdb.EnsureCreated();
+var hist = new DeviceRepository(hdb);
+
+TrustedDevice[] hDevices =
+{
+    NewDevice(null, "거실PC", "192.168.0.10"),
+    NewDevice(null, "노트북", "192.168.0.11"),
+    NewDevice(null, "회의실PC", "192.168.0.12"),
+    NewDevice(null, "1층_PC", "192.168.0.13"),    // 이름에 _ 가 들어 있다 (LIKE 특수 글자 검사용)
+};
+foreach (TrustedDevice d in hDevices)
+    hist.Create(d);
+
+string[] reasons = { "이 PC 에서 끊음", "상대가 끊음", "연결 끊김", "다시 연결 실패" };
+var made = new List<HistRow>();
+
+// 25줄: 기기 3대에 돌아가며. 5번째마다 "연결 중" 으로 남기고, 7번째마다 지연을 못 잰 기록.
+for (int i = 0; i < 25; i++)
+{
+    TrustedDevice d = hDevices[i % 3];
+    long id = hist.StartConnection(d.DeviceId) ?? -1;
+
+    if (i % 5 == 4)
+    {
+        made.Add(new HistRow(id, d.DeviceName, true, null, null, 0));
+        continue;
+    }
+
+    double? latency = i % 7 == 0 ? null : Math.Round(1.0 + i * 0.1, 1);
+    hist.EndConnection(id, d.DeviceId, reasons[i % 4], latency, i * 10);
+    made.Add(new HistRow(id, d.DeviceName, false, reasons[i % 4], latency, i * 10));
+}
+
+// 26번째 줄: 1층_PC
+{
+    long id = hist.StartConnection(hDevices[3].DeviceId) ?? -1;
+    hist.EndConnection(id, hDevices[3].DeviceId, "상대가 끊음", 2.0, 30);
+    made.Add(new HistRow(id, "1층_PC", false, "상대가 끊음", 2.0, 30));
+}
+
+int totalRows = made.Count;   // 26
+List<long> newestFirst = made.Select(m => m.Id).OrderByDescending(x => x).ToList();
+Console.WriteLine();
+Console.WriteLine($"  (7주차 시험용 DB: 기기 {hDevices.Length}대 · 연결 기록 {totalRows}줄 · 연결 중 {made.Count(m => m.Open)}줄)");
+
+
+// ═════════════════════════════════════════════════════════
+Section("E. 페이지 나누기 · 정렬 (7주차)");
+// ═════════════════════════════════════════════════════════
+
+PagedResult<ConnectionHistoryItem>? p = hist.GetConnectionHistory(new ConnectionQuery());
+Check("조건 없이 조회 (기본값 적용) → 200", hist.LastResult, StoreResult.Ok, hist);
+Expect($"  기본값 page=1 · size=10 · sort=connectedAt,desc · status=all — 실제 page={p?.Page} size={p?.Size} sort={p?.Sort} status={p?.Status}",
+    p is { Page: 1, Size: 10, Sort: "connectedAt,desc", Status: "all" });
+Expect($"  전체 {totalRows}건 · {(totalRows + 9) / 10}페이지, 이번 페이지 10줄, 다음 페이지 있음, 이전 페이지 없음",
+    p != null && p.TotalElements == totalRows && p.TotalPages == (totalRows + 9) / 10 && p.Items.Count == 10 && p.HasNext && !p.HasPrevious);
+Expect("  최신순 (기록 번호 큰 것부터 10줄)", p != null && p.Items.Select(x => x.LogId).SequenceEqual(newestFirst.Take(10)));
+
+ShowPage("GET /connections?page=1&size=3", hist.GetConnectionHistory(new ConnectionQuery { Page = 1, Size = 3 }));
+
+p = hist.GetConnectionHistory(new ConnectionQuery { Page = 3 });
+Expect($"page=3 → 마지막 페이지 {totalRows - 20}줄, 다음 페이지 없음, 이전 페이지 있음",
+    p != null && p.Items.Count == totalRows - 20 && !p.HasNext && p.HasPrevious);
+
+p = hist.GetConnectionHistory(new ConnectionQuery { Page = 4 });
+Check("page=4 (데이터가 없는 페이지) → 200, 빈 목록", hist.LastResult, StoreResult.Ok, hist);
+Expect($"  빈 목록이지만 전체 개수는 그대로 {totalRows}, 다음 페이지 없음", p != null && p.Items.Count == 0 && p.TotalElements == totalRows && !p.HasNext);
+
+var seen = new List<long>();
+for (int pg = 1; pg <= 3; pg++)
+    seen.AddRange(hist.GetConnectionHistory(new ConnectionQuery { Page = pg })!.Items.Select(x => x.LogId));
+Expect($"1~3 페이지를 이어 붙이면 {totalRows}줄이 빠짐·겹침 없이 한 번씩", seen.Count == totalRows && seen.Distinct().Count() == totalRows);
+
+p = hist.GetConnectionHistory(new ConnectionQuery { Size = 100 });
+Expect($"size=100 → 한 페이지에 {totalRows}줄 전부, 1페이지", p != null && p.Items.Count == totalRows && p.TotalPages == 1);
+
+p = hist.GetConnectionHistory(new ConnectionQuery { Sort = "messages,asc", Size = 100 });
+Expect("sort=messages,asc → 메시지 수 작은 것부터", p != null && IsSorted(p.Items.Select(x => (double)x.MessageCount), ascending: true));
+
+p = hist.GetConnectionHistory(new ConnectionQuery { Sort = "latency,desc", Size = 100 });
+Expect("sort=latency,desc → 평균 지연 큰 것부터, 못 잰 기록(null)은 맨 뒤",
+    p != null && IsSorted(p.Items.Where(x => x.AvgLatencyMs != null).Select(x => x.AvgLatencyMs!.Value), ascending: false)
+              && p.Items.SkipWhile(x => x.AvgLatencyMs != null).All(x => x.AvgLatencyMs == null));
+
+p = hist.GetConnectionHistory(new ConnectionQuery { Sort = "device,asc", Size = 100 });
+Expect("sort=device,asc → 기기 이름순", p != null && p.Items.Select(x => x.DeviceName).SequenceEqual(p.Items.Select(x => x.DeviceName).OrderBy(x => x, StringComparer.Ordinal)));
+
+p = hist.GetConnectionHistory(new ConnectionQuery { Sort = "MESSAGES" });
+Expect($"sort=MESSAGES (대문자, 방향 생략) → messages,desc 로 처리 — 실제 {p?.Sort}", p?.Sort == "messages,desc");
+
+
+// ═════════════════════════════════════════════════════════
+Section("F. 상태 필터 · 키워드 검색 (7주차)");
+// ═════════════════════════════════════════════════════════
+
+int openCount = made.Count(m => m.Open);
+p = hist.GetConnectionHistory(new ConnectionQuery { Status = "open" });
+Expect($"status=open → 연결 중 {openCount}건만", p != null && p.TotalElements == openCount && p.Items.All(x => x.IsOpen));
+
+p = hist.GetConnectionHistory(new ConnectionQuery { Status = "closed", Size = 100 });
+Expect($"status=closed → 종료 {totalRows - openCount}건만", p != null && p.TotalElements == totalRows - openCount && p.Items.All(x => !x.IsOpen));
+
+p = hist.GetConnectionHistory(new ConnectionQuery { Status = "Open" });
+Expect("status=Open (대소문자 섞임) → open 으로 처리", p?.Status == "open" && p.TotalElements == openCount);
+
+int laptop = made.Count(m => m.Device == "노트북");
+p = hist.GetConnectionHistory(new ConnectionQuery { Keyword = "노트북", Size = 100 });
+Expect($"keyword=노트북 → 기기 이름에 '노트북' 이 든 {laptop}건", p != null && p.TotalElements == laptop && p.Items.All(x => x.DeviceName == "노트북"));
+
+int byPeer = made.Count(m => m.Reason == "상대가 끊음");
+p = hist.GetConnectionHistory(new ConnectionQuery { Keyword = "상대", Size = 100 });
+Expect($"keyword=상대 → 끊긴 이유에 '상대' 가 든 {byPeer}건", p != null && p.TotalElements == byPeer && p.Items.All(x => x.DisconnectReason == "상대가 끊음"));
+
+int both = made.Count(m => !m.Open && m.Device == "노트북");
+p = hist.GetConnectionHistory(new ConnectionQuery { Status = "closed", Keyword = "노트북", Size = 3 });
+Expect($"status=closed AND keyword=노트북 → 두 조건 모두 맞는 {both}건 (종료이면서 노트북)",
+    p != null && p.TotalElements == both && p.Items.All(x => !x.IsOpen && x.DeviceName == "노트북"));
+ShowPage("GET /connections?status=closed&keyword=노트북&size=3", p);
+
+p = hist.GetConnectionHistory(new ConnectionQuery { Status = "open", Keyword = "상대" });
+Expect("status=open AND keyword=상대 → 0건 (연결 중인 기록은 끊긴 이유가 없음), 페이지 0", p is { TotalElements: 0, TotalPages: 0, HasNext: false });
+
+p = hist.GetConnectionHistory(new ConnectionQuery { Keyword = "_" });
+Expect("keyword=_ → '1층_PC' 1건만 (_ 를 '아무 글자 하나' 가 아니라 글자 그대로 찾음)", p is { TotalElements: 1 } && p.Items[0].DeviceName == "1층_PC");
+
+p = hist.GetConnectionHistory(new ConnectionQuery { Keyword = "%" });
+Expect("keyword=% → 0건 (% 를 '아무 글자' 가 아니라 글자 그대로 찾음)", p is { TotalElements: 0 });
+
+p = hist.GetConnectionHistory(new ConnectionQuery { Keyword = "' OR 1=1 --" });
+Check("keyword=' OR 1=1 -- (SQL 인젝션 시도) → 200, 글자로만 찾아서 0건", hist.LastResult, StoreResult.Ok, hist);
+Expect("  기록이 새어 나오지 않음 (0건)", p is { TotalElements: 0 });
+
+int livingClosed = made.Count(m => m.Device == "거실PC" && !m.Open);
+p = hist.GetConnectionHistory(new ConnectionQuery { DeviceId = hDevices[0].DeviceId, Status = "closed", Sort = "latency,asc", Size = 100 });
+Expect($"기기(거실PC) + status=closed + sort=latency,asc → {livingClosed}건, 지연 작은 것부터",
+    p != null && p.TotalElements == livingClosed && p.Items.All(x => x.DeviceName == "거실PC")
+              && IsSorted(p.Items.Where(x => x.AvgLatencyMs != null).Select(x => x.AvgLatencyMs!.Value), ascending: true));
+
+
+// ═════════════════════════════════════════════════════════
+Section("G. 잘못된 조건 → 400 / 비워 두면 기본값 (7주차)");
+// ═════════════════════════════════════════════════════════
+
+BadQuery("page=0", new ConnectionQuery { Page = 0 });
+BadQuery("page=-1", new ConnectionQuery { Page = -1 });
+BadQuery("page=100001 (범위 밖)", new ConnectionQuery { Page = 100_001 });
+BadQuery("size=0", new ConnectionQuery { Size = 0 });
+BadQuery("size=101 (한 번에 너무 많이)", new ConnectionQuery { Size = 101 });
+BadQuery("sort=password,desc (없는 정렬 기준)", new ConnectionQuery { Sort = "password,desc" });
+BadQuery("sort=connectedAt,sideways (없는 방향)", new ConnectionQuery { Sort = "connectedAt,sideways" });
+BadQuery("sort=connectedAt;DROP TABLE device (SQL 인젝션 시도)", new ConnectionQuery { Sort = "connectedAt;DROP TABLE device" });
+BadQuery("status=CANCELLED (없는 상태)", new ConnectionQuery { Status = "CANCELLED" });
+BadQuery("keyword 51자 (너무 김)", new ConnectionQuery { Keyword = new string('가', 51) });
+BadQuery("deviceId=빈 ID", new ConnectionQuery { DeviceId = Guid.Empty });
+
+p = hist.GetConnectionHistory(new ConnectionQuery { Sort = "", Status = "  ", Keyword = "   " });
+Check("sort=\"\" · status=\"  \" · keyword=\"   \" (빈 값) → 400 이 아니라 기본값으로 200", hist.LastResult, StoreResult.Ok, hist);
+Expect($"  적용된 값: sort={p?.Sort} status={p?.Status} keyword={(p?.Keyword ?? "없음")} · {p?.TotalElements}건",
+    p is { Sort: "connectedAt,desc", Status: "all", Keyword: null } && p.TotalElements == totalRows);
+
+Expect("DB 표(테이블)가 그대로 있음 (인젝션 시도 뒤 기기 4대)", hist.GetAll().Count == hDevices.Length);
+
+broken.GetConnectionHistory(new ConnectionQuery());
+Check("DB 를 열 수 없음 → 500 (프로그램이 멈추지 않음)", broken.LastResult, StoreResult.Error, broken);
+
+
+// ═════════════════════════════════════════════════════════
+Section("H. 대량 데이터 (연결 기록 10만 줄) (7주차)");
+// ═════════════════════════════════════════════════════════
+
+var bdb = new KvmDatabase(Path.Combine(folder, "bulk.db"));
+bdb.EnsureCreated();
+var bulk = new DeviceRepository(bdb);
+TrustedDevice[] bDevices = Enumerable.Range(0, 10).Select(i => NewDevice(null, i == 3 ? "노트북" : $"PC{i:D2}", $"10.0.0.{i + 1}")).ToArray();
+foreach (TrustedDevice d in bDevices)
+    bulk.Create(d);
+
+const int bulkRows = 100_000;
+var swBulk = Stopwatch.StartNew();
+using (SqliteConnection conn = bdb.Open())
+using (SqliteTransaction tx = conn.BeginTransaction())
+using (SqliteCommand cmd = conn.CreateCommand())
+{
+    // 시험 데이터는 빨리 넣으려고 SQL 로 바로 넣는다. (조회는 아래에서 저장소 코드로)
+    cmd.Transaction = tx;
+    cmd.CommandText = @"
+INSERT INTO connection_log (device_id, connected_at, disconnected_at, avg_latency_ms, message_count, disconnect_reason)
+VALUES ($dev, $at, CASE WHEN $open THEN NULL ELSE $at END, $lat, $msg, CASE WHEN $open THEN NULL ELSE $reason END);";
+    var pDev = cmd.Parameters.Add("$dev", SqliteType.Text);
+    var pAt = cmd.Parameters.Add("$at", SqliteType.Text);
+    var pOpen = cmd.Parameters.Add("$open", SqliteType.Integer);
+    var pLat = cmd.Parameters.Add("$lat", SqliteType.Real);
+    var pMsg = cmd.Parameters.Add("$msg", SqliteType.Integer);
+    var pReason = cmd.Parameters.Add("$reason", SqliteType.Text);
+    DateTime t0 = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+    for (int i = 0; i < bulkRows; i++)
+    {
+        pDev.Value = bDevices[i % 10].DeviceId.ToString("D");
+        pAt.Value = t0.AddMinutes(i).ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'");
+        pOpen.Value = i % 1000 == 0 ? 1 : 0;
+        pLat.Value = 1.0 + i % 50 * 0.1;
+        pMsg.Value = i % 500;
+        pReason.Value = reasons[i % 4];
+        cmd.ExecuteNonQuery();
+    }
+
+    tx.Commit();
+}
+Console.WriteLine($"  연결 기록 {bulkRows:N0}줄 넣음 ({swBulk.ElapsedMilliseconds}ms)");
+
+TimedPage("첫 페이지   page=1&size=20", new ConnectionQuery { Page = 1, Size = 20 }, 20);
+TimedPage("마지막 페이지 page=5000&size=20", new ConnectionQuery { Page = 5000, Size = 20 }, 20);
+TimedPage("복합 조건   status=closed&keyword=노트북&sort=latency,desc", new ConnectionQuery { Status = "closed", Keyword = "노트북", Sort = "latency,desc" }, 10);
+TimedPage("한도 최대   size=100", new ConnectionQuery { Size = 100 }, 100);
+
+Console.WriteLine();
+Console.WriteLine("  ── 최신순 첫 페이지의 실행 계획 (EXPLAIN QUERY PLAN) ──");
+using (SqliteConnection conn = bdb.Open())
+using (SqliteCommand cmd = conn.CreateCommand())
+{
+    cmd.CommandText = @"EXPLAIN QUERY PLAN
+SELECT l.log_id FROM connection_log l JOIN device d ON d.device_id = l.device_id
+ ORDER BY l.connected_at DESC, l.log_id DESC LIMIT 20 OFFSET 0;";
+    using SqliteDataReader r = cmd.ExecuteReader();
+    while (r.Read())
+        Console.WriteLine("    " + r.GetString(3));
+}
+
+
+// ═════════════════════════════════════════════════════════
 Console.WriteLine();
 Console.WriteLine(new string('═', 60));
 Console.WriteLine($"  결과: 통과 {passed} · 실패 {failed}");
@@ -333,6 +577,45 @@ static string ToJson(object? value) => JsonSerializer.Serialize(value, new JsonS
 static string Indent(string text, string pad) =>
     string.Join(Environment.NewLine, text.Split('\n').Select(line => pad + line.TrimEnd('\r')));
 
+// ── 7주차 도우미 ──────────────────────────────────────────
+
+// 웹 API 응답처럼 요청 줄과 JSON 을 찍는다.
+void ShowPage(string request, PagedResult<ConnectionHistoryItem>? page)
+{
+    Console.WriteLine();
+    Console.WriteLine($"  ── {request} → {(int)hist.LastResult} ──");
+    Console.WriteLine(Indent(ToJson(page), "  "));
+}
+
+// 잘못된 조건이면 400 이고 결과가 null 이어야 한다.
+void BadQuery(string name, ConnectionQuery query)
+{
+    PagedResult<ConnectionHistoryItem>? result = hist.GetConnectionHistory(query);
+    Check(name + " → 400", result == null ? hist.LastResult : StoreResult.Ok, StoreResult.Invalid, hist);
+}
+
+// 대량 데이터에서 한 페이지를 읽는 시간
+void TimedPage(string name, ConnectionQuery query, int expectedItems)
+{
+    var sw = Stopwatch.StartNew();
+    PagedResult<ConnectionHistoryItem>? page = bulk.GetConnectionHistory(query);
+    long ms = sw.ElapsedMilliseconds;
+    Expect($"{name} → {(int)bulk.LastResult}, {page?.Items.Count}줄 / 전체 {page?.TotalElements:N0}건, {ms}ms",
+        page != null && page.Items.Count == expectedItems);
+}
+
+static bool IsSorted(IEnumerable<double> values, bool ascending)
+{
+    double? prev = null;
+    foreach (double v in values)
+    {
+        if (prev.HasValue && (ascending ? v < prev.Value : v > prev.Value))
+            return false;
+        prev = v;
+    }
+    return true;
+}
+
 // 실행 계획을 보려고 DeviceRepository 의 통합 조회와 같은 SQL 을 둔다.
 static string DetailSqlForPlan() => @"
 SELECT d.device_id, l.position, IFNULL(c.connection_count, 0)
@@ -344,3 +627,6 @@ SELECT d.device_id, l.position, IFNULL(c.connection_count, 0)
   LEFT JOIN (SELECT device_id, COUNT(*) AS connection_count
                FROM connection_log GROUP BY device_id) c
          ON c.device_id = d.device_id;";
+
+// 7주차 시험 데이터 한 줄 (기대값 계산용)
+record HistRow(long Id, string Device, bool Open, string? Reason, double? Latency, long Messages);

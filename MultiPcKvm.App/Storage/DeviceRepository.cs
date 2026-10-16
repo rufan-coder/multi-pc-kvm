@@ -38,6 +38,9 @@ namespace MultiPcKvm.App.Storage
     //    GetDeviceDetail(id)         기기 한 대 + 배치 + 연결 통계 + 최근 기록 → 200 / 404
     //    GetAllDetails()             모든 기기 + 배치 + 연결 통계를 쿼리 1번에 (N+1 없음)
     //
+    //  연결 기록 목록 (필터·검색·정렬·페이지) — 7주차, DeviceRepository.History.cs
+    //    GetConnectionHistory(조건)  조건에 맞는 기록 한 페이지 + 전체 개수 → 200 / 400 / 500
+    //
     //  DB 자체가 고장 났을 때(파일 잠김·손상 등) 쓰기 작업은 예외 대신 500(Error) 을 돌려준다.
     //
     //  SQL 을 이 파일 밖으로 내보내지 않는다.
@@ -47,7 +50,7 @@ namespace MultiPcKvm.App.Storage
     //  ※ 스레드: 화면 담당 스레드에서만 부른다는 전제다.
     //            LastMessage 가 공유 상태라 여러 스레드에서 동시에 쓰면 섞인다.
     // ─────────────────────────────────────────────────────────────
-    public class DeviceRepository
+    public partial class DeviceRepository
     {
         private readonly KvmDatabase _db;
 
