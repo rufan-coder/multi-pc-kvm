@@ -203,6 +203,12 @@ namespace MultiPcKvm.Network.Discovery
                     continue;
                 }
 
+                // IPv4 가 꺼진 어댑터는 GetIPProperties 를 부르기 전에 건너뛴다.
+                // (아래 catch 로도 잡히지만, 어댑터마다 NetworkInformationException 이 나서
+                //  디버그 출력에 수십 줄씩 찍힌다)
+                if (!nic.Supports(NetworkInterfaceComponent.IPv4))
+                    continue;
+
                 IPInterfaceProperties properties;
                 int interfaceIndex;
 
