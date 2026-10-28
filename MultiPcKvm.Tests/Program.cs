@@ -24,11 +24,29 @@ using MultiPcKvm.App.Storage;
 //    G. 잘못된 조건      : page·size·sort·status·keyword 가 잘못되면 400, 빈 값은 기본값, DB 고장 500
 //    H. 대량 데이터      : 연결 기록 10만 줄에서 첫·마지막 페이지, 복합 조건 시간
 //
-//  실제 DB(%AppData%\MultiPcKvm\kvm.db)는 건드리지 않는다. 임시 폴더에 시험용 DB 를 만들고 끝나면 지운다.
+//  검사는 실제 DB(%AppData%\MultiPcKvm\kvm.db)를 건드리지 않는다. 임시 폴더에 시험용 DB 를 만들고 끝나면 지운다.
+//  (실제 DB 를 쓰는 건 처음 메뉴의 2 · 3 번 "시연용 기록" 뿐이다)
 //  실패한 항목 수를 종료 코드로 돌려준다. (0 이면 전부 통과)
 // ─────────────────────────────────────────────────────────────
 
 Console.OutputEncoding = Encoding.UTF8;   // 한글이 깨지지 않게
+
+// ── 메뉴 (8주차) ─────────────────────────────────────────
+// Enter 만 누르면 예전처럼 검사를 돈다.
+// 2 · 3 은 실제 DB 에 시연용 연결 기록을 넣고 지운다. (연결 기록 창 화면을 찍을 때. DemoData.cs)
+// 입력을 넣을 수 없는 환경(자동 실행)에서는 메뉴 없이 바로 검사한다.
+if (!Console.IsInputRedirected)
+{
+    Console.WriteLine("  1) 검사 실행 (Enter)");
+    Console.WriteLine("  2) 시연용 연결 기록 30개 넣기 (실제 DB)");
+    Console.WriteLine("  3) 시연용 연결 기록 지우기 (실제 DB)");
+    Console.Write("  번호: ");
+    string? choice = Console.ReadLine()?.Trim();
+
+    if (choice == "2") { DemoData.Seed(); return 0; }
+    if (choice == "3") { DemoData.Remove(); return 0; }
+    Console.WriteLine();
+}
 
 string folder = Path.Combine(Path.GetTempPath(), "MultiPcKvm-tests-" + Guid.NewGuid().ToString("N")[..8]);
 Directory.CreateDirectory(folder);

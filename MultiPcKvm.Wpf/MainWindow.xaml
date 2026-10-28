@@ -92,12 +92,22 @@
 
         <!-- ═══ 기기 목록 제목 ═══════════════════════════════ -->
 
+        <!-- 오른쪽 끝 [연결 기록] 버튼: 누르면 연결 기록 창(ConnectionHistoryWindow)이 새 창으로 뜬다. (8주차) -->
         <Grid Grid.Row="1" Margin="2,4,2,6">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
             <TextBlock Text="주변 기기" Style="{StaticResource SectionTitle}"
                        VerticalAlignment="Center" Margin="0" />
-            <TextBlock x:Name="SearchingText" Text="검색 중..."
+            <TextBlock x:Name="SearchingText" Grid.Column="1" Text="검색 중..."
                        Style="{StaticResource Dim}"
-                       HorizontalAlignment="Right" VerticalAlignment="Center" />
+                       VerticalAlignment="Center" />
+            <Button Grid.Column="2" Content="연결 기록" Padding="10,2" Margin="10,0,0,0"
+                    FontSize="11" VerticalAlignment="Center"
+                    ToolTip="지금까지의 연결 기록을 검색하고 페이지로 넘겨 봅니다"
+                    Click="HistoryButton_Click" />
         </Grid>
 
 
