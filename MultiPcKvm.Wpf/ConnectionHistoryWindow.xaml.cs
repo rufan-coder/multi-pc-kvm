@@ -13,6 +13,10 @@ namespace MultiPcKvm.Wpf
     //
     //    상태 탭 · 정렬 · 검색  → 1페이지로 되돌리고 불러오기   (이전 페이지 번호를 끌고 가지 않는다)
     //    페이지 번호 · 이전/다음 → 그 페이지만 불러오기          (조건은 그대로)
+    //    [새로 고침] · F5        → 지금 페이지를 다시 불러오기  (창을 열어 둔 사이 생긴 연결도 보이게)
+    //
+    //  검색창의 글자는 탭·정렬·새로 고침 때도 같이 적용한다. (8주차 리뷰 반영)
+    //  Enter 를 안 누른 채 탭을 바꿔도, 화면에 보이는 검색어와 실제 조건이 어긋나지 않게 한다.
     //
     //  데이터는 ConnectionHistoryClient 가 다른 스레드에서 가져온다. 이 창은 결과만 그린다.
     // ─────────────────────────────────────────────────────────────
@@ -36,6 +40,13 @@ namespace MultiPcKvm.Wpf
         // 창이 다 만들어지기 전에는 탭·정렬 이벤트를 무시한다. (InitializeComponent 중에도 이벤트가 온다)
         private bool _ready;
 
+        // 이 시간보다 오래 걸릴 때만 "불러오는 중…" 을 띄운다. (8주차 리뷰 반영)
+        // 보통은 몇 ms 만에 끝나서, 바로 띄우면 페이지를 넘길 때마다 안내가 깜빡인다.
+        private const int LoadingDelayMs = 150;
+
+        // 지금 응답을 기다리는 요청 번호. 0 이면 기다리는 것 없음.
+        private int _pendingNo;
+
         public ConnectionHistoryWindow()
         {
             InitializeComponent();
@@ -57,6 +68,7 @@ namespace MultiPcKvm.Wpf
                 return;
 
             _status = status;
+            ApplyKeywordBox();
             _page = 1;
             await LoadAsync();
         }
@@ -68,6 +80,7 @@ namespace MultiPcKvm.Wpf
                 return;
 
             _sort = sort;
+            ApplyKeywordBox();
             _page = 1;
             await LoadAsync();
         }
@@ -87,10 +100,43 @@ namespace MultiPcKvm.Wpf
 
         private async Task SearchAsync()
         {
-            // 빈칸만 있으면 검색어 없음 (전체)
-            string text = KeywordBox.Text.Trim();
-            _keyword = text.Length == 0 ? null : text;
+            ApplyKeywordBox();
             _page = 1;
+            await LoadAsync();
+        }
+
+        // 검색창 글자를 조건에 넣는다. 빈칸만 있으면 검색어 없음 (전체)
+        // 검색어가 바뀌었으면 true
+        private bool ApplyKeywordBox()
+        {
+            string text = KeywordBox.Text.Trim();
+            string? keyword = text.Length == 0 ? null : text;
+
+            bool changed = keyword != _keyword;
+            _keyword = keyword;
+            return changed;
+        }
+
+        // [새로 고침]
+        private async void RefreshButton_Click(object sender, RoutedEventArgs e) => await RefreshAsync();
+
+        // F5 = 새로 고침 (창 어디에 있든)
+        private async void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key != Key.F5)
+                return;
+
+            e.Handled = true;
+            await RefreshAsync();
+        }
+
+        // 지금 조건 그대로 다시 불러온다.
+        // 검색창 글자가 바뀌어 있으면 검색과 같으므로 1페이지부터.
+        private async Task RefreshAsync()
+        {
+            if (ApplyKeywordBox())
+                _page = 1;
+
             await LoadAsync();
         }
 
@@ -133,15 +179,17 @@ namespace MultiPcKvm.Wpf
 
             QueryText.Text = "?" + ConnectionHistoryClient.ToQueryString(query);
 
-            // 불러오는 동안: 안내를 띄우고 페이지 버튼을 잠근다. (누른 채로 또 누르지 않게)
-            ShowNotice("불러오는 중…", "");
-            SetPagingEnabled(false);
+            // 불러오는 동안: 오래 걸리면(150ms 넘게) 안내를 띄우고 페이지 버튼을 잠근다.
+            _pendingNo = myNo;
+            _ = ShowLoadingLaterAsync(myNo);
 
             HistoryResponse response = await _client.GetHistoryAsync(query);
 
             // 그사이 다른 조건으로 또 요청했으면 이 답은 버린다.
             if (myNo != _requestNo)
                 return;
+
+            _pendingNo = 0;
 
             // ── 실패 (400 / 500) ──
             if (response.Page is not PagedResult<ConnectionHistoryItem> page)
@@ -184,6 +232,18 @@ namespace MultiPcKvm.Wpf
                 : $"전체 {page.TotalElements:N0}건 · {page.Page}/{page.TotalPages} 페이지";
 
             DrawPageButtons(page.Page, page.TotalPages, page.HasPrevious, page.HasNext);
+        }
+
+        // LoadingDelayMs 가 지나도 그 요청이 안 끝났으면 "불러오는 중…" 을 띄운다.
+        private async Task ShowLoadingLaterAsync(int requestNo)
+        {
+            await Task.Delay(LoadingDelayMs);
+
+            if (_pendingNo != requestNo)
+                return;     // 이미 끝났거나 더 새 요청이 있다
+
+            ShowNotice("불러오는 중…", "");
+            SetPagingEnabled(false);    // 누른 채로 또 누르지 않게
         }
 
         // 페이지 번호 버튼을 새로 만든다. 지금 페이지를 가운데 두고 최대 5개.

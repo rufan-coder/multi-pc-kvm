@@ -4,12 +4,13 @@
         Title="연결 기록"
         Height="560" Width="820" MinHeight="420" MinWidth="680"
         WindowStartupLocation="CenterOwner"
-        Background="#F5F6F8">
+        Background="#F5F6F8"
+        PreviewKeyDown="Window_PreviewKeyDown">
 
     <!--
         연결 기록 창 (8주차)
 
-        위   : 상태 탭 [전체 / 연결 중 / 종료] · 정렬 · 검색창
+        위   : 상태 탭 [전체 / 연결 중 / 종료] · 정렬 · 검색창 · [새로 고침](F5)
         가운데: 연결 기록 표 (불러오는 중 / 결과 없음 / 오류 안내가 표 위에 겹쳐 뜬다)
         아래 : [이전] 1 2 3 [다음] · 전체 개수 · 지금 조건(page=1&...)
 
@@ -50,6 +51,7 @@
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
 
                 <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
@@ -80,6 +82,11 @@
 
                 <Button Grid.Column="4" Content="검색" Padding="12,4" Margin="6,0,0,0"
                         Click="SearchButton_Click" />
+
+                <!-- 창을 열어 둔 사이 새로 생긴 연결도 보이게 지금 페이지를 다시 읽는다. (F5 도 같음) -->
+                <Button Grid.Column="5" Content="새로 고침" Padding="10,4" Margin="6,0,0,0"
+                        ToolTip="지금 조건으로 다시 불러옵니다 (F5)"
+                        Click="RefreshButton_Click" />
             </Grid>
 
             <!-- ═══ 가운데: 표 + 겹쳐 뜨는 안내 ════════════════ -->

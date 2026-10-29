@@ -1026,8 +1026,22 @@ SELECT device_id, device_name, last_ip, is_trusted, paired_at, last_seen_at
             }
             catch (SqliteException ex)
             {
-                return Fail(StoreResult.Error, $"{what} 중 DB 오류 (SQLite {ex.SqliteErrorCode}): {ex.Message}");
+                return Fail(StoreResult.Error, $"{what} 중 DB 오류: {DescribeSqliteError(ex)} (SQLite {ex.SqliteErrorCode})");
             }
         }
+
+        // 자주 나는 SQLite 오류를 사람이 알아듣는 한글로 바꾼다. (8주차 리뷰 반영)
+        // 화면에 그대로 보여주는 글자라 "database is locked" 같은 영어가 나오지 않게 한다.
+        // 목록에 없는 오류는 원래 영어 문구를 그대로 둔다. (원인 추적용)
+        private static string DescribeSqliteError(SqliteException ex) => ex.SqliteErrorCode switch
+        {
+            5 or 6 => "다른 곳에서 DB 를 쓰는 중이라 잠겨 있습니다. 잠시 뒤 다시 시도하세요",
+            8 => "DB 파일에 쓸 수 없습니다 (읽기 전용)",
+            10 => "DB 파일을 읽거나 쓰는 중 디스크 오류가 났습니다",
+            11 or 26 => "DB 파일이 손상됐거나 DB 파일이 아닙니다",
+            13 => "디스크 공간이 부족합니다",
+            14 => "DB 파일을 열 수 없습니다 (폴더·권한 확인)",
+            _ => ex.Message,
+        };
     }
 }

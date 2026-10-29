@@ -59,7 +59,7 @@ namespace MultiPcKvm.Wpf
                 {
                     // 저장소가 잡지 못한 예외(파일 권한 등)도 화면까지 올라가지 않게 500 으로 바꾼다.
                     DiagLog.Write($"연결 기록 조회 실패 | {queryString} | {ex.Message}");
-                    return new HistoryResponse(null, StoreResult.Error, ex.Message, watch.ElapsedMilliseconds, queryString);
+                    return new HistoryResponse(null, StoreResult.Error, "예상하지 못한 오류: " + ex.Message, watch.ElapsedMilliseconds, queryString);
                 }
             });
         }
