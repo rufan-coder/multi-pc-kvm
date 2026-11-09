@@ -169,7 +169,11 @@
                                     </Ellipse>
 
                                     <!-- 마우스를 올리면 연결 통계(연결 횟수·마지막 연결·평균 지연)를 보여준다. (6주차) -->
-                                    <StackPanel Grid.Column="1" ToolTip="{Binding DetailText}">
+                                    <!-- 이름을 더블클릭하면 기기 상세 창이 열린다. (10주차, MainWindow.DeviceDetail.cs)
+                                         Background="Transparent" : 글자 사이 빈 곳을 눌러도 잡히게 -->
+                                    <StackPanel Grid.Column="1" ToolTip="{Binding DetailText}"
+                                                Background="Transparent"
+                                                MouseLeftButtonDown="DeviceName_MouseLeftButtonDown">
                                         <TextBlock Text="{Binding Name}"
                                                    FontSize="14" FontWeight="SemiBold" />
                                         <TextBlock Text="{Binding StatusText}"

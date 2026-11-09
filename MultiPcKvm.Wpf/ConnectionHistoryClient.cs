@@ -4,7 +4,7 @@ using MultiPcKvm.App.Storage;
 namespace MultiPcKvm.Wpf
 {
     // ─────────────────────────────────────────────────────────────
-    //  연결 기록 목록을 가져오는 요청 모듈. (8주차)
+    //  연결 기록 목록 · 기기 상세를 가져오는 요청 모듈. (9주차, 기기 상세는 10주차)
     //
     //  웹 프론트엔드의 "API 요청 함수"(getPostList({ page, status, keyword })) 자리다.
     //  화면(ConnectionHistoryWindow)은 이것만 부르고, DB·SQL 은 모른다.
@@ -64,6 +64,28 @@ namespace MultiPcKvm.Wpf
             });
         }
 
+        // 기기 한 대의 상세 (기기 정보 + 화면 배치 + 연결 통계 + 최근 기록). 10주차 기기 상세 창에서 쓴다.
+        // 6주차 GetDeviceDetail 을 다른 스레드에서 부른다. 없는 기기면 Code = 404, Detail = null.
+        public Task<DetailResponse> GetDeviceDetailAsync(Guid deviceId, int recent = 10)
+        {
+            return Task.Run(() =>
+            {
+                try
+                {
+                    var repository = new DeviceRepository(new KvmDatabase(_dbPath));
+                    DeviceDetail? detail = repository.GetDeviceDetail(deviceId, recent);
+
+                    DiagLog.Write($"기기 상세 조회 | {deviceId} | {(int)repository.LastResult} {repository.LastMessage}");
+                    return new DetailResponse(detail, repository.LastResult, repository.LastMessage);
+                }
+                catch (Exception ex)
+                {
+                    DiagLog.Write($"기기 상세 조회 실패 | {deviceId} | {ex.Message}");
+                    return new DetailResponse(null, StoreResult.Error, "예상하지 못한 오류: " + ex.Message);
+                }
+            });
+        }
+
         // 조건 → "page=1&size=10&sort=connectedAt,desc&status=all&keyword=노트북"
         // 웹의 URL 쿼리스트링에 해당한다. 창 아래쪽과 진단 기록에 그대로 보여준다.
         // (사람이 읽으려는 글자라 한글을 %XX 로 바꾸지 않는다)
@@ -97,4 +119,7 @@ namespace MultiPcKvm.Wpf
         string Message,
         long ElapsedMs,
         string QueryString);
+
+    // 기기 상세 요청 한 번의 결과. Detail 은 성공(200)일 때만 있다.
+    internal sealed record DetailResponse(DeviceDetail? Detail, StoreResult Code, string Message);
 }

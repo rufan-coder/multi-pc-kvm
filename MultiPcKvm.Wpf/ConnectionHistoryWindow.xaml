@@ -91,7 +91,10 @@
 
             <!-- ═══ 가운데: 표 + 겹쳐 뜨는 안내 ════════════════ -->
             <Grid Grid.Row="1">
-                <ListView x:Name="HistoryList" BorderBrush="#E3E5E9">
+                <!-- 줄을 더블클릭하면 그 기기의 상세 창이 열린다. (10주차) -->
+                <ListView x:Name="HistoryList" BorderBrush="#E3E5E9"
+                          ToolTip="줄을 더블클릭하면 기기 상세를 봅니다"
+                          MouseDoubleClick="HistoryList_MouseDoubleClick">
                     <ListView.View>
                         <GridView>
                             <GridViewColumn Header="기기" Width="130" DisplayMemberBinding="{Binding DeviceName}" />

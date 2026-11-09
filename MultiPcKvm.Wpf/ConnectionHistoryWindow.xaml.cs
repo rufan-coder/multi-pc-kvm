@@ -140,6 +140,19 @@ namespace MultiPcKvm.Wpf
             await LoadAsync();
         }
 
+        // 줄을 더블클릭하면 그 기기의 상세 창을 연다. (10주차)
+        // 상세 창은 메인 창이 관리한다. (이미 열려 있으면 그 창을 앞으로)
+        private void HistoryList_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+        {
+            // 머리줄·스크롤 막대를 더블클릭한 경우는 무시한다. (줄 위에서 누른 것만)
+            if (ItemsControl.ContainerFromElement(HistoryList, e.OriginalSource as DependencyObject)
+                    is not ListViewItem { Content: HistoryRow row })
+                return;
+
+            if (Owner is MainWindow main)
+                main.OpenDeviceDetail(row.DeviceId);
+        }
+
         private async void PrevButton_Click(object sender, RoutedEventArgs e) => await GoToPageAsync(_page - 1);
 
         private async void NextButton_Click(object sender, RoutedEventArgs e) => await GoToPageAsync(_page + 1);
@@ -321,22 +334,29 @@ namespace MultiPcKvm.Wpf
     }
 
 
-    // 표의 한 줄. 저장소의 기록(ConnectionHistoryItem)을 사람이 읽는 글자로 바꾼 것.
+    // 표의 한 줄. 저장소의 기록을 사람이 읽는 글자로 바꾼 것.
     // 시각은 DB 에 UTC 로 있으므로 여기서 이 PC 의 시간대로 바꾼다.
+    // DeviceId : 줄을 더블클릭했을 때 어느 기기의 상세 창을 열지 (10주차)
     internal sealed record HistoryRow(
         string DeviceName,
         string ConnectedText,
         string DisconnectedText,
         string ReasonText,
         string LatencyText,
-        string MessageText)
+        string MessageText,
+        Guid DeviceId)
     {
-        public static HistoryRow From(ConnectionHistoryItem item) => new(
-            item.DeviceName,
+        // 연결 기록 창의 줄 (기기 이름이 기록에 들어 있다)
+        public static HistoryRow From(ConnectionHistoryItem item) => From(item, item.DeviceName);
+
+        // 기기 상세 창의 "최근 연결 기록" 줄 (기기 이름은 상세에서 따로 받는다. 10주차)
+        public static HistoryRow From(ConnectionRecord item, string deviceName) => new(
+            deviceName,
             item.ConnectedAt.ToLocalTime().ToString("MM/dd HH:mm:ss"),
             item.DisconnectedAt is DateTime end ? end.ToLocalTime().ToString("MM/dd HH:mm:ss") : "연결 중",
             item.DisconnectReason ?? "-",
             item.AvgLatencyMs is double ms ? $"{ms:F1}ms" : "-",
-            item.MessageCount.ToString("N0"));
+            item.MessageCount.ToString("N0"),
+            item.DeviceId);
     }
 }
