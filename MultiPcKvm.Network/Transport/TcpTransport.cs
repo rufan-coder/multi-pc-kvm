@@ -165,6 +165,17 @@ namespace MultiPcKvm.Network.Transport
 
         public event Action<InputMessage>? MessageReceived;
 
+        /// <summary>
+        /// 새 TCP 연결이 현재 연결로 등록됐을 때. (내가 건 줄이든 상대가 걸어온 줄이든)
+        /// 인자는 상대의 실제 IP.
+        ///
+        /// PeerConnection 이 이걸 보고 UDP 상대 주소를 다시 넣는다.
+        /// (끊길 때 Disconnect 가 UDP 주소를 지우므로, 다시 붙으면 다시 넣어야 마우스 이동이 간다)
+        ///
+        /// 네트워크 스레드에서 불린다. 오래 걸리는 일을 하면 안 된다.
+        /// </summary>
+        public event Action<IPAddress?>? Connected;
+
 
         public bool IsConnected =>
             _connection?.Client.Connected == true;
@@ -465,6 +476,20 @@ namespace MultiPcKvm.Network.Transport
             // Dispose 는 lock 밖에서 한다.
             // (ReceiveLoop 의 finally 가 CompareExchange 로 정리)
             toDispose?.Dispose();
+
+            // 새 연결이 등록됐음을 알린다. (lock 밖에서, ReceiveLoop 시작 전에)
+            if (registered)
+            {
+                try
+                {
+                    Connected?.Invoke(candidate.PeerAddress);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine(
+                        $"TCP 연결 알림 처리 오류: {ex.Message}");
+                }
+            }
 
             return registered;
         }

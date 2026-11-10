@@ -209,6 +209,17 @@ namespace MultiPcKvm.Network.Connection
             Udp.MessageReceived +=
                 OnMessageReceived;
 
+            // TCP 가 (다시) 붙을 때마다 UDP 상대 주소를 다시 넣는다.
+            //
+            // Disconnect() 는 UDP 상대 주소까지 지운다.
+            // 그런데 다시 연결될 때 ConnectAsync() 를 거치지 않는 경우가 있다.
+            //   · 상대가 나에게 걸어온 연결 (조종당하는 쪽은 ConnectAsync 를 부르지 않는다)
+            //   · 상대가 먼저 걸어와서 이미 TCP 가 붙어 있어 ConnectAsync 를 건너뛴 경우
+            // 그러면 UDP 주소가 비어 있어서 마우스 이동을 보내지도 받지도 못한다.
+            // ("UDP 상대 PC가 설정되지 않았습니다")
+            Tcp.Connected +=
+                OnTcpConnected;
+
 
             // -----------------------------------------------------
             // UDP 상대 Endpoint를 미리 설정
@@ -395,6 +406,25 @@ namespace MultiPcKvm.Network.Connection
         {
             MessageReceived?.Invoke(
                 message);
+        }
+
+
+        // =========================================================
+        // TCP 가 (다시) 붙음 → UDP 상대 주소 다시 넣기
+        // =========================================================
+
+        private void OnTcpConnected(
+            System.Net.IPAddress? remote)
+        {
+            // 주소는 생성자 · ConnectAsync 와 같게 IpAddress 를 쓴다.
+            // (UDP 수신은 이 주소에서 온 패킷만 받으므로 세 곳이 같아야 한다)
+            if (Udp.SetRemoteEndpoint(
+                    IpAddress,
+                    _remoteUdpPort))
+            {
+                Console.WriteLine(
+                    $"UDP 대상 설정: {IpAddress}:{_remoteUdpPort} (TCP 연결됨, 상대 {remote?.ToString() ?? "?"})");
+            }
         }
 
 
