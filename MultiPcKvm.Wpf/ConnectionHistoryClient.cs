@@ -87,7 +87,8 @@ namespace MultiPcKvm.Wpf
         }
 
         // 조건 → "page=1&size=10&sort=connectedAt,desc&status=all&keyword=노트북"
-        // 웹의 URL 쿼리스트링에 해당한다. 창 아래쪽과 진단 기록에 그대로 보여준다.
+        // 웹의 URL 쿼리스트링에 해당한다. 진단 기록(kvm-log.txt)에 그대로 남긴다.
+        // (9~10주차에는 연결 기록 창 아래에도 보여줬는데, 11주차 배포 준비 때 화면에서는 뺐다)
         // (사람이 읽으려는 글자라 한글을 %XX 로 바꾸지 않는다)
         public static string ToQueryString(ConnectionQuery query)
         {

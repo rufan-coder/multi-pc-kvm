@@ -12,7 +12,8 @@
 
         위   : 상태 탭 [전체 / 연결 중 / 종료] · 정렬 · 검색창 · [새로 고침](F5)
         가운데: 연결 기록 표 (불러오는 중 / 결과 없음 / 오류 안내가 표 위에 겹쳐 뜬다)
-        아래 : [이전] 1 2 3 [다음] · 전체 개수 · 지금 조건(page=1&...)
+        아래 : [이전] 1 2 3 [다음] · 전체 개수
+               (조건 글자 page=1&... 는 11주차 배포 준비 때 화면에서 뺐다. 진단 기록 kvm-log.txt 에는 계속 남는다)
 
         동작은 ConnectionHistoryWindow.xaml.cs, 데이터 요청은 ConnectionHistoryClient.cs 에 있다.
     -->
@@ -39,7 +40,6 @@
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
-                <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
@@ -132,11 +132,6 @@
                 <TextBlock x:Name="CountText" HorizontalAlignment="Right" VerticalAlignment="Center"
                            FontSize="11" Foreground="#6B7280" />
             </Grid>
-
-            <!-- 지금 조건. 웹의 주소창 쿼리스트링(?page=2...) 자리 -->
-            <TextBlock x:Name="QueryText" Grid.Row="3" Margin="0,8,0,0"
-                       FontSize="11" Foreground="#9098A5" FontFamily="Consolas"
-                       TextTrimming="CharacterEllipsis" />
         </Grid>
     </Border>
 </Window>

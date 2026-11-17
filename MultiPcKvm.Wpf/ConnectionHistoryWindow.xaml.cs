@@ -190,8 +190,6 @@ namespace MultiPcKvm.Wpf
                 Keyword = _keyword,
             };
 
-            QueryText.Text = "?" + ConnectionHistoryClient.ToQueryString(query);
-
             // 불러오는 동안: 오래 걸리면(150ms 넘게) 안내를 띄우고 페이지 버튼을 잠근다.
             _pendingNo = myNo;
             _ = ShowLoadingLaterAsync(myNo);
